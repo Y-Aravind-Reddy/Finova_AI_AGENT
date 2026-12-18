@@ -4,6 +4,8 @@ import cors, { type CorsOptions } from 'cors';
 import { errorMessage, logger } from './lib/logger.ts';
 import { createAgentsRouter, type AgentsDeps } from './routes/agents.ts';
 import { createJobsRouter, type JobRunners } from './routes/jobs.ts';
+import { createVoiceRouter } from './routes/voice.ts';
+import type { VoiceDeps } from './voice/voiceAgent.ts';
 
 /** package.json sits one level above both src/ (dev) and dist/ (production). */
 function readVersion(): string {
@@ -41,6 +43,8 @@ export interface AppOptions {
   jobRunners?: JobRunners;
   /** Tests inject a fake authenticate / Gemini. */
   agents?: AgentsDeps;
+  /** Tests inject fake policy search / Gemini for the voice agent. */
+  voice?: VoiceDeps;
 }
 
 /** Builds the Express app without listening (tests use it directly). */
@@ -62,6 +66,9 @@ export function createApp(options: AppOptions = {}): Express {
 
   // Signed-in users (Supabase JWT, RLS via the user's own client).
   app.use('/api/agents', createAgentsRouter(options.agents));
+
+  // Twilio voice webhooks (VOICE_AGENT_ENABLED=true + valid X-Twilio-Signature).
+  app.use('/api/voice', createVoiceRouter(options.voice));
 
   app.use((_req, res) => {
     res.status(404).json({ error: 'Not Found' });

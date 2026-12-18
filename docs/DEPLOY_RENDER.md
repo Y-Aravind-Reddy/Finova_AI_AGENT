@@ -79,3 +79,32 @@ curl -X POST https://finova-ai-agent.onrender.com/api/jobs/dispatch   -> 401 (no
   which uses ~744 of the 750 free hours/month. If the main website is also a free Render service, put one of
   them on the Starter plan.
 - Logs: Dashboard → finova-ai-agent → **Logs** (JSON lines; no tokens or keys are logged).
+
+## 5. Voice agent (optional, step 7): policy answers only
+Callers are not signed in, so the voice agent has **no account access**. It answers policy questions only from
+documents an admin marked public. It transfers to a human for account questions, emergencies (stolen card,
+fraud, money debited...), angry callers, and after 2 failed answers. Nothing is stored.
+
+1. Mark the documents callers may hear (Supabase SQL editor):
+   ```sql
+   UPDATE public.ai_knowledge_documents
+   SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"voice_public": true}'::jsonb
+   WHERE id = '<document uuid>';
+   ```
+   (Migration `20261220090000_voice_public_policy.sql` must be applied first.)
+2. Twilio console → Phone Numbers → your number → Voice: **A call comes in** → Webhook, `POST`,
+   `https://finova-ai-agent.onrender.com/api/voice/incoming`
+3. Render environment:
+
+   | Key | Value |
+   |---|---|
+   | `VOICE_AGENT_ENABLED` | `true` |
+   | `TWILIO_AUTH_TOKEN` | Twilio console → Account → Auth Token |
+   | `VOICE_NUMBER_TENANTS` | `+91XXXXXXXXXX=<tenant_id>` (one pair per bank number, comma separated) |
+   | `VOICE_TRANSFER_NUMBER` | the human support line, e.g. `+91XXXXXXXXXX` |
+   | `VOICE_WEBHOOK_BASE_URL` | `https://finova-ai-agent.onrender.com` (must match the URL in Twilio exactly) |
+
+4. Call the number. Logs show `voice call` / `voice turn` lines (call id + outcome; the caller's words are never logged).
+
+Twilio waits about 15 s for an answer. If the free service is asleep the first call fails, which is one more
+reason to keep the 2-minute pg_cron dispatch job running.

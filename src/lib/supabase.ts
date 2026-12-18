@@ -41,6 +41,18 @@ export function userClient(accessToken: string): SupabaseClient {
   });
 }
 
+let anon: SupabaseClient | null = null;
+
+/**
+ * Anonymous client (anon key, no user). Only for callers who cannot sign in
+ * (the phone voice agent); RLS + grants allow it nothing but public functions.
+ */
+export function anonClient(): SupabaseClient {
+  if (anon) return anon;
+  anon = createClient(supabaseUrl(), anonKey(), { auth: NO_SESSION });
+  return anon;
+}
+
 let admin: SupabaseClient | null = null;
 
 /** Service-role client. Background jobs (src/jobs/*) ONLY — never in a user request handler. */

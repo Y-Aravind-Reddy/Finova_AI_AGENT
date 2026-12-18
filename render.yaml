@@ -52,3 +52,11 @@ services:
         sync: false
       - key: TWILIO_PHONE_NUMBER
         sync: false
+      # Voice agent (step 7): "+91xxxxxxxxxx=tenant_id" pairs, comma separated
+      - key: VOICE_NUMBER_TENANTS
+        sync: false
+      # Human support line callers are transferred to
+      - key: VOICE_TRANSFER_NUMBER
+        sync: false
+      - key: VOICE_WEBHOOK_BASE_URL
+        value: https://finova-ai-agent.onrender.com
