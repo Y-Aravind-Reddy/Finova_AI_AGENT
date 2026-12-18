@@ -1,0 +1,23 @@
+# dependencies / build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# secrets — never commit real env files
+.env
+.env.*
+# .env.example is also kept out of git (owner request); variable names are listed in docs/AGENT_BUILD_SPEC.md section 6
+
+# logs / OS / editor
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# local Supabase CLI state
+supabase/.branches/
+supabase/.temp/

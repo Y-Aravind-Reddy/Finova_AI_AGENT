@@ -1,0 +1,51 @@
+# Render Blueprint for the Finova agents service.
+# Dashboard -> New -> Blueprint -> pick this repo. Secrets (sync: false) are
+# asked for once in the dashboard and never stored in git.
+services:
+  - type: web
+    name: finova-agents
+    runtime: node
+    plan: free
+    # --include=dev: NODE_ENV=production would otherwise skip devDependencies,
+    # and the build needs TypeScript.
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_FAST_MODEL
+        sync: false
+      - key: GEMINI_MAIN_MODEL
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: NOTIFY_FROM_EMAIL
+        sync: false
+      - key: CRON_SECRET
+        generateValue: true
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
+      - key: AUTHORIZED_SUPER_ADMIN_EMAIL
+        sync: false
+      - key: VOICE_AGENT_ENABLED
+        value: "false"
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_PHONE_NUMBER
+        sync: false

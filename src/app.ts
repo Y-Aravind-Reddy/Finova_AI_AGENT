@@ -1,0 +1,83 @@
+import { readFileSync } from 'node:fs';
+import express, { type ErrorRequestHandler, type Express } from 'express';
+import cors, { type CorsOptions } from 'cors';
+import { errorMessage, logger } from './lib/logger.ts';
+import { createJobsRouter, type JobRunners } from './routes/jobs.ts';
+
+/** package.json sits one level above both src/ (dev) and dist/ (production). */
+function readVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: string };
+    return pkg.version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+export const VERSION = readVersion();
+
+/** ALLOWED_ORIGINS="https://a.com, https://b.com/" -> ["https://a.com", "https://b.com"] */
+export function parseAllowedOrigins(raw = process.env.ALLOWED_ORIGINS || ''): string[] {
+  return raw
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
+export function corsOptions(allowed: string[]): CorsOptions {
+  return {
+    // Requests without an Origin (server-to-server proxy, pg_net, curl) are not
+    // browser cross-origin calls; auth / cron secret still protects them.
+    origin: (origin, callback) => callback(null, !origin || allowed.includes(origin)),
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Authorization', 'Content-Type'],
+    maxAge: 600,
+  };
+}
+
+export interface AppOptions {
+  /** Tests inject fake job runners (no database / Gemini / email). */
+  jobRunners?: JobRunners;
+}
+
+/** Builds the Express app without listening (tests use it directly). */
+export function createApp(options: AppOptions = {}): Express {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1); // Render sits behind one proxy
+
+  app.use(cors(corsOptions(parseAllowedOrigins())));
+  app.use(express.json({ limit: '1mb' }));
+
+  // Render health check. No auth, no database call (must answer even if Supabase is down).
+  app.get('/health', (_req, res) => {
+    res.json({ status: 'ok', version: VERSION });
+  });
+
+  // pg_cron only (x-cron-secret). Registered before the 404 handler.
+  app.use('/api/jobs', createJobsRouter(options.jobRunners));
+
+  // Registered in step 5:
+  //   app.use('/api/agents', agentsRouter);
+
+  app.use((_req, res) => {
+    res.status(404).json({ error: 'Not Found' });
+  });
+
+  const onError: ErrorRequestHandler = (err, _req, res, _next) => {
+    const status = Number((err as { status?: number }).status) || 500;
+    if (status === 400) {
+      res.status(400).json({ error: 'Bad Request', details: 'Malformed JSON body.' });
+      return;
+    }
+    if (status === 413) {
+      res.status(413).json({ error: 'Payload Too Large', details: 'Request body exceeds 1 MB.' });
+      return;
+    }
+    logger.error('unhandled error', { error: errorMessage(err).slice(0, 300) });
+    res.status(500).json({ error: 'Internal Server Error' });
+  };
+  app.use(onError);
+
+  return app;
+}
