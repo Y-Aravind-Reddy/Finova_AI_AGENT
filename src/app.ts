@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import express, { type ErrorRequestHandler, type Express } from 'express';
 import cors, { type CorsOptions } from 'cors';
 import { errorMessage, logger } from './lib/logger.ts';
+import { createAgentsRouter, type AgentsDeps } from './routes/agents.ts';
 import { createJobsRouter, type JobRunners } from './routes/jobs.ts';
 
 /** package.json sits one level above both src/ (dev) and dist/ (production). */
@@ -38,6 +39,8 @@ export function corsOptions(allowed: string[]): CorsOptions {
 export interface AppOptions {
   /** Tests inject fake job runners (no database / Gemini / email). */
   jobRunners?: JobRunners;
+  /** Tests inject a fake authenticate / Gemini. */
+  agents?: AgentsDeps;
 }
 
 /** Builds the Express app without listening (tests use it directly). */
@@ -57,8 +60,8 @@ export function createApp(options: AppOptions = {}): Express {
   // pg_cron only (x-cron-secret). Registered before the 404 handler.
   app.use('/api/jobs', createJobsRouter(options.jobRunners));
 
-  // Registered in step 5:
-  //   app.use('/api/agents', agentsRouter);
+  // Signed-in users (Supabase JWT, RLS via the user's own client).
+  app.use('/api/agents', createAgentsRouter(options.agents));
 
   app.use((_req, res) => {
     res.status(404).json({ error: 'Not Found' });
