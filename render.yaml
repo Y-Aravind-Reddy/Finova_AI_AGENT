@@ -3,7 +3,8 @@
 # asked for once in the dashboard and never stored in git.
 services:
   - type: web
-    name: finova-agents
+    # Must match the live service name (https://finova-ai-agent.onrender.com).
+    name: finova-ai-agent
     runtime: node
     plan: free
     # --include=dev: NODE_ENV=production would otherwise skip devDependencies,
@@ -33,8 +34,10 @@ services:
         sync: false
       - key: NOTIFY_FROM_EMAIL
         sync: false
+      # Set by hand: the SAME value must be stored in Supabase Vault
+      # (finova_agents_cron_secret) so pg_cron can call /api/jobs/*.
       - key: CRON_SECRET
-        generateValue: true
+        sync: false
       - key: ALLOWED_ORIGINS
         sync: false
       - key: PUBLIC_APP_URL
