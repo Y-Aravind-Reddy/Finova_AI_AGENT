@@ -137,3 +137,53 @@ describe('jobs + cron migration', () => {
     }
   });
 });
+
+describe('RED alert SMS migration', () => {
+  const sql = read(files.find((f) => f.endsWith('_red_alert_sms.sql'))!);
+  const fnBody = (fn: string) => {
+    const body = sql.slice(sql.indexOf(`FUNCTION public.${fn}(`));
+    return body.slice(0, body.indexOf('$$;', body.indexOf('AS $$') + 5));
+  };
+
+  it('SMS is off by default per tenant, with a capped hourly limit the ADMIN can edit', () => {
+    expect(sql).toMatch(/sms_enabled\s+BOOLEAN NOT NULL DEFAULT FALSE/);
+    expect(sql).toMatch(/max_sms_per_hour\s+INT\s+NOT NULL DEFAULT 20/);
+    expect(sql).toMatch(/CHECK \(max_sms_per_hour BETWEEN 1 AND 500\)/);
+    expect(sql).toMatch(/GRANT UPDATE \(sms_enabled, max_sms_per_hour\) ON TABLE public\.alert_rules TO authenticated/);
+  });
+
+  it('sms_deliveries is server-only: RLS on, no grants or policies for app users', () => {
+    expect(sql).toMatch(/REVOKE ALL ON TABLE public\.sms_deliveries FROM PUBLIC, anon, authenticated/);
+    expect(sql).toMatch(/ALTER TABLE public\.sms_deliveries ENABLE ROW LEVEL SECURITY/);
+    expect(sql).not.toMatch(/CREATE POLICY[^;]*sms_deliveries/i);
+    expect(sql).toMatch(/UNIQUE \(notification_id, user_id\)/);
+  });
+
+  it('only RED notifications, only staff roles, never customers', () => {
+    const claim = fnBody('claim_sms_deliveries');
+    expect(claim).toMatch(/nt\.severity = 'RED'/);
+    expect(claim).toMatch(/r\.sms_enabled/);
+    expect(claim).toMatch(/p\.role::text IN \('ADMIN', 'FINANCE_ANALYST', 'SUPPORT_EXECUTIVE'\)/);
+    expect(claim).not.toMatch(/CUSTOMER/);
+    expect(claim).toMatch(/p\.status::text = 'Active'/);
+  });
+
+  it('claims with SKIP LOCKED, applies the hourly cap under a per-tenant lock', () => {
+    const claim = fnBody('claim_sms_deliveries');
+    expect(claim).toMatch(/FOR UPDATE OF nt SKIP LOCKED/);
+    expect(claim).toMatch(/FOR UPDATE SKIP LOCKED/);
+    expect(claim).toMatch(/pg_advisory_xact_lock/);
+    expect(claim).toMatch(/Hourly SMS cap reached/);
+  });
+
+  it('writes audit rows and every function is callable only by service_role', () => {
+    expect(fnBody('complete_sms_delivery')).toMatch(/write_system_audit_log/);
+    expect(fnBody('claim_sms_deliveries')).toMatch(/write_system_audit_log/);
+    const fns = [...sql.matchAll(/CREATE\s+OR\s+REPLACE\s+FUNCTION\s+public\.(\w+)/gi)].map((m) => m[1]!);
+    expect(fns.sort()).toEqual(['claim_sms_deliveries', 'complete_sms_delivery', 'normalize_phone_e164']);
+    for (const fn of fns) {
+      expect(sql).toMatch(new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC, anon, authenticated`));
+      expect(sql).not.toMatch(new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO[^;]*authenticated`));
+    }
+  });
+});

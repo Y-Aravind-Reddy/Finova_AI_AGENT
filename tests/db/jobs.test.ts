@@ -232,6 +232,120 @@ describe.skipIf(!DB_URL)('job functions (database)', () => {
     expect(visible).toHaveLength(0);
   });
 
+  // ---------------------------------------------------------------- RED alert SMS
+  describe('RED alert SMS', () => {
+    type Claimed = { id: string; notification_id: string; phone: string | null; attempt: number };
+    const claimSms = () => one<Claimed[]>(`SELECT public.claim_sms_deliveries(200, 3) AS v`);
+    const deliveriesFor = (notificationId: string) =>
+      q<{ user_id: string; phone: string | null; status: string; error: string | null }>(
+        `SELECT user_id, phone, status, error FROM public.sms_deliveries WHERE notification_id = $1 ORDER BY user_id`,
+        [notificationId],
+      );
+
+    beforeEach(async () => {
+      // Other rows in the test database must not crowd out this test's rows.
+      await q(`UPDATE public.sms_deliveries SET status = 'SENT' WHERE status IN ('PENDING', 'FAILED')`);
+      await q(`UPDATE public.notifications SET sms_queued_at = now() WHERE severity = 'RED' AND sms_queued_at IS NULL`);
+    });
+
+    it('normalizes phone numbers (India default), invalid -> NULL', async () => {
+      const cases: [string | null, string | null][] = [
+        ['98765 43210', '+919876543210'],
+        ['098765-43210', '+919876543210'],
+        ['919876543210', '+919876543210'],
+        ['+91 (98765) 43210', '+919876543210'],
+        ['0044 20 7946 0958', '+442079460958'],
+        ['+1 415 555 0100', '+14155550100'],
+        ['12345', null],
+        ['5876543210', null], // Indian mobiles start with 6-9
+        ['', null],
+        [null, null],
+      ];
+      for (const [input, expected] of cases) {
+        expect(await one(`SELECT public.normalize_phone_e164($1) AS v`, [input])).toBe(expected);
+      }
+    });
+
+    it('off by default: a RED notification creates no SMS', async () => {
+      await q(`UPDATE public.profiles SET phone = '9876543210' WHERE id = $1`, [admin]);
+      const id = await notify(null, 'ADMIN', 'RED');
+      expect((await claimSms()).filter((d) => d.notification_id === id)).toHaveLength(0);
+      expect(await deliveriesFor(id)).toHaveLength(0);
+    });
+
+    it('enabled: one SMS per staff member of the role, handed out once; no phone -> SKIPPED', async () => {
+      await q(`UPDATE public.alert_rules SET sms_enabled = TRUE WHERE tenant_id = $1`, [tenant]);
+      await q(`UPDATE public.profiles SET phone = '98765 43210' WHERE id = $1`, [admin]);
+      const admin2 = await createUser('ADMIN', 'Ada Two'); // no phone
+      const id = await notify(null, 'ADMIN', 'RED');
+
+      const first = (await claimSms()).filter((d) => d.notification_id === id);
+      expect(first).toEqual([expect.objectContaining({ phone: '+919876543210', attempt: 1 })]);
+      expect((await claimSms()).filter((d) => d.notification_id === id)).toHaveLength(0);
+
+      const rows = await deliveriesFor(id);
+      expect(rows).toHaveLength(2);
+      expect(rows.find((r) => r.user_id === admin2)).toMatchObject({ status: 'SKIPPED', error: 'No valid phone number.' });
+    });
+
+    it('never texts customers; ORANGE/NORMAL and old RED notifications are ignored', async () => {
+      await q(`UPDATE public.alert_rules SET sms_enabled = TRUE WHERE tenant_id = $1`, [tenant]);
+      await q(`UPDATE public.profiles SET phone = '9876543210' WHERE id IN ($1, $2)`, [admin, customer]);
+      const toCustomer = await notify(customer, null, 'RED');
+      const orange = await notify(null, 'ADMIN', 'ORANGE');
+      const old = await notify(null, 'ADMIN', 'RED');
+      await q(`UPDATE public.notifications SET created_at = now() - INTERVAL '2 hours' WHERE id = $1`, [old]);
+
+      await claimSms();
+      expect(await deliveriesFor(toCustomer)).toHaveLength(0);
+      expect(await deliveriesFor(orange)).toHaveLength(0);
+      expect(await deliveriesFor(old)).toHaveLength(0);
+    });
+
+    it('hourly cap: deliveries over max_sms_per_hour are SKIPPED', async () => {
+      await q(`UPDATE public.alert_rules SET sms_enabled = TRUE, max_sms_per_hour = 1 WHERE tenant_id = $1`, [tenant]);
+      const admin2 = await createUser('ADMIN', 'Ada Two');
+      await q(`UPDATE public.profiles SET phone = '9876543210' WHERE id IN ($1, $2)`, [admin, admin2]);
+      const id = await notify(null, 'ADMIN', 'RED');
+
+      await claimSms();
+      const statuses = (await deliveriesFor(id)).map((r) => r.status).sort();
+      expect(statuses).toEqual(['PENDING', 'SKIPPED']);
+      expect((await deliveriesFor(id)).find((r) => r.status === 'SKIPPED')!.error).toBe('Hourly SMS cap reached.');
+    });
+
+    it('FAILED is retried up to the max attempts; SENT is final and audited', async () => {
+      await q(`UPDATE public.alert_rules SET sms_enabled = TRUE WHERE tenant_id = $1`, [tenant]);
+      await q(`UPDATE public.profiles SET phone = '9876543210' WHERE id = $1`, [admin]);
+      const id = await notify(null, 'ADMIN', 'RED');
+
+      const [d] = (await claimSms()).filter((x) => x.notification_id === id);
+      expect(await one(`SELECT public.complete_sms_delivery($1, 'FAILED', NULL, 'Twilio HTTP 503') AS v`, [d!.id])).toBe(true);
+      const [retry] = (await claimSms()).filter((x) => x.notification_id === id);
+      expect(retry).toMatchObject({ id: d!.id, attempt: 2 });
+
+      expect(await one(`SELECT public.complete_sms_delivery($1, 'SENT', 'SM123', NULL) AS v`, [d!.id])).toBe(true);
+      expect(await one(`SELECT public.complete_sms_delivery($1, 'FAILED', NULL, 'late') AS v`, [d!.id])).toBe(false);
+      expect(await one(`SELECT status AS v FROM public.sms_deliveries WHERE id = $1`, [d!.id])).toBe('SENT');
+      expect(await q(`SELECT 1 FROM public.audit_logs WHERE target = $1 AND action = 'SMS_SENT'`, [`sms:${d!.id}`])).toHaveLength(1);
+    });
+
+    it('a logged-in ADMIN cannot read sms_deliveries or call the SMS functions', async () => {
+      await q(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ sub: admin, role: 'authenticated' })]);
+      await q(`SET LOCAL ROLE authenticated`);
+      for (const sql of [
+        `SELECT 1 FROM public.sms_deliveries LIMIT 1`,
+        `SELECT public.claim_sms_deliveries(50)`,
+        `SELECT public.complete_sms_delivery(gen_random_uuid(), 'SENT')`,
+      ]) {
+        await q('SAVEPOINT s');
+        await expect(q(sql)).rejects.toThrow(/permission denied/);
+        await q('ROLLBACK TO SAVEPOINT s');
+      }
+      await q(`RESET ROLE`);
+    });
+  });
+
   it('job functions cannot be called by a logged-in user', async () => {
     await q(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ sub: admin, role: 'authenticated' })]);
     await q(`SET LOCAL ROLE authenticated`);

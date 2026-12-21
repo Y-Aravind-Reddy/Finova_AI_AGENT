@@ -12,7 +12,7 @@ Live service: **https://finova-ai-agent.onrender.com** (`GET /health`)
 |---|---|
 | **Role agents** | A chat API with one agent per role: Main/Admin, Finance, Support, Customer, plus a Compliance agent and a guardrail. Gemini function calling, with tools limited to each role. |
 | **Alert rules** | Database triggers in Supabase flag risky transactions, emergency support tickets and missing KYC. They keep working while Render sleeps. |
-| **Notifications** | In-app notifications through Supabase Realtime, and emails through Resend. |
+| **Notifications** | In-app notifications through Supabase Realtime, emails through Resend, and SMS through Twilio for RED alerts (staff only, off by default). |
 | **Scheduled jobs** | `pg_cron` calls `/api/jobs/*` on a schedule: email dispatch, AI explanations of alerts, RED alert escalation, onboarding reminders and the daily report. |
 | **Voice agent** (optional) | A Twilio phone line that answers questions about public bank policies only. Turned off unless `VOICE_AGENT_ENABLED=true`. |
 
@@ -33,7 +33,7 @@ Agents service (Render) ───► Gemini
    ▼
 Supabase (shared) ── triggers create alerts + notifications
    │  pg_cron + pg_net (x-cron-secret)
-   └────────► /api/jobs/* on Render ───► Resend (email)
+   └────────► /api/jobs/* on Render ───► Resend (email), Twilio (SMS)
 ```
 
 ## API
@@ -43,7 +43,7 @@ Supabase (shared) ── triggers create alerts + notifications
 | GET | `/health` | anyone | health check |
 | GET | `/api/agents/me` | signed-in user | the user's role, agent, label and tools |
 | POST | `/api/agents/chat` | signed-in user | `{ message, thread_id? }` → `{ answer, steps, sources, thread_id, agent }` |
-| POST | `/api/jobs/dispatch` | pg_cron | send pending emails and explain new alerts |
+| POST | `/api/jobs/dispatch` | pg_cron | send pending emails, SMS for RED alerts, and explain new alerts |
 | POST | `/api/jobs/red-ticket-escalation` | pg_cron | escalate RED alerts that were not acknowledged |
 | POST | `/api/jobs/onboarding-reminders` | pg_cron | remind customers who have not finished sign-up |
 | POST | `/api/jobs/daily-report` | pg_cron | the daily report for each bank |
@@ -105,6 +105,7 @@ Never commit `.env`. On Render, set these in the dashboard.
 | `SUPABASE_SERVICE_ROLE_KEY` | scheduled jobs only |
 | `GEMINI_API_KEY`, `GEMINI_FAST_MODEL`, `GEMINI_MAIN_MODEL` | Gemini |
 | `RESEND_API_KEY`, `NOTIFY_FROM_EMAIL` | email. Without a key, emails are marked SKIPPED |
+| `SMS_ENABLED`, `TWILIO_SMS_FROM` (+ `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`) | SMS for RED alerts. Off unless `SMS_ENABLED=true` |
 | `CRON_SECRET` | the shared secret pg_cron sends in `x-cron-secret` |
 | `ALLOWED_ORIGINS` | website URLs allowed by CORS, comma separated |
 | `PUBLIC_APP_URL` | website URL used in email links |
@@ -129,5 +130,5 @@ The free plan sleeps after 15 minutes with no requests and takes about a minute 
 ## Docs
 
 - [docs/AGENT_BUILD_SPEC.md](docs/AGENT_BUILD_SPEC.md): full design and build steps
-- [docs/DEPLOY_RENDER.md](docs/DEPLOY_RENDER.md): deploy and Vault setup
+- [docs/DEPLOY_RENDER.md](docs/DEPLOY_RENDER.md): deploy, Vault setup, voice agent and SMS
 - [docs/STEP8_MAIN_WEBSITE.md](docs/STEP8_MAIN_WEBSITE.md): how the main website connects

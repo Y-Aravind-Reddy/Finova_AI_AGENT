@@ -44,6 +44,13 @@ services:
         sync: false
       - key: AUTHORIZED_SUPER_ADMIN_EMAIL
         sync: false
+      # SMS for RED alerts (docs/DEPLOY_RENDER.md section 6). Master switch:
+      # set "true" in the dashboard; unset or anything else = no SMS.
+      - key: SMS_ENABLED
+        sync: false
+      # Twilio sender for SMS; empty = TWILIO_PHONE_NUMBER
+      - key: TWILIO_SMS_FROM
+        sync: false
       - key: VOICE_AGENT_ENABLED
         value: "false"
       - key: TWILIO_ACCOUNT_SID

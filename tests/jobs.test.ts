@@ -36,6 +36,7 @@ type MockRunners = { [K in keyof JobRunners]: ReturnType<typeof vi.fn<JobRunners
 function fakeRunners(): MockRunners {
   return {
     dispatch: vi.fn<JobRunners['dispatch']>(async () => ({ claimed: 0 })),
+    sms: vi.fn<JobRunners['sms']>(async () => ({ enabled: false, claimed: 0 })),
     explain: vi.fn<JobRunners['explain']>(async () => ({ claimed: 0 })),
     redTicketEscalation: vi.fn<JobRunners['redTicketEscalation']>(async () => ({ escalated: 0 })),
     onboardingReminders: vi.fn<JobRunners['onboardingReminders']>(async () => ({ reminded: 0 })),
@@ -104,15 +105,30 @@ describe('/api/jobs/* with the secret', () => {
   const call = (app: ReturnType<typeof createApp>, path: string, body: object = {}) =>
     request(app).post(path).set('x-cron-secret', SECRET).send(body);
 
-  it('dispatch runs email dispatch, then alert explanations', async () => {
+  it('dispatch runs email dispatch, then RED alert SMS, then alert explanations', async () => {
     const runners = fakeRunners();
     const order: string[] = [];
     runners.dispatch.mockImplementation(async () => (order.push('dispatch'), { claimed: 2 }));
+    runners.sms.mockImplementation(async () => (order.push('sms'), { claimed: 3 }));
     runners.explain.mockImplementation(async () => (order.push('explain'), { claimed: 1 }));
     const res = await call(createApp({ jobRunners: runners }), '/api/jobs/dispatch');
     expect(res.status).toBe(200);
-    expect(res.body).toMatchObject({ job: 'dispatch', ok: true, result: { dispatch: { claimed: 2 }, explain: { claimed: 1 } } });
-    expect(order).toEqual(['dispatch', 'explain']);
+    expect(res.body).toMatchObject({
+      job: 'dispatch',
+      ok: true,
+      result: { dispatch: { claimed: 2 }, sms: { claimed: 3 }, explain: { claimed: 1 } },
+    });
+    expect(order).toEqual(['dispatch', 'sms', 'explain']);
+  });
+
+  it('an SMS failure still reports email dispatch and runs explanations', async () => {
+    const runners = fakeRunners();
+    runners.sms.mockRejectedValue(new Error('twilio down'));
+    const res = await call(createApp({ jobRunners: runners }), '/api/jobs/dispatch');
+    expect(res.status).toBe(200);
+    expect(res.body.result.sms).toEqual({ error: 'twilio down' });
+    expect(res.body.result.dispatch).toEqual({ claimed: 0 });
+    expect(runners.explain).toHaveBeenCalledOnce();
   });
 
   it('an explanation failure still reports the dispatch result', async () => {

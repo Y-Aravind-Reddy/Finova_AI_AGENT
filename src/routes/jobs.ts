@@ -7,6 +7,7 @@ import { dispatchNotifications } from '../jobs/dispatchNotifications.ts';
 import { explainAlerts } from '../jobs/explainAlerts.ts';
 import { onboardingReminders } from '../jobs/onboardingReminders.ts';
 import { redTicketEscalation } from '../jobs/redTicketEscalation.ts';
+import { sendRedSms } from '../jobs/sendRedSms.ts';
 
 /**
  * /api/jobs/* — called ONLY by pg_cron (pg_net) with the `x-cron-secret` header
@@ -16,6 +17,7 @@ import { redTicketEscalation } from '../jobs/redTicketEscalation.ts';
 
 export interface JobRunners {
   dispatch: () => Promise<unknown>;
+  sms: () => Promise<unknown>;
   explain: () => Promise<unknown>;
   redTicketEscalation: () => Promise<unknown>;
   onboardingReminders: () => Promise<unknown>;
@@ -24,6 +26,7 @@ export interface JobRunners {
 
 export const defaultRunners: JobRunners = {
   dispatch: () => dispatchNotifications(),
+  sms: () => sendRedSms(),
   explain: () => explainAlerts(),
   redTicketEscalation: () => redTicketEscalation(),
   onboardingReminders: () => onboardingReminders(),
@@ -78,20 +81,23 @@ export function createJobsRouter(runners: JobRunners = defaultRunners): Router {
   const router = Router();
   router.use(requireCronSecret());
 
-  // Every 2 min: emails first, then AI explanations for new alerts (spec 4.1).
-  // An explanation failure must not hide the dispatch result.
+  // Every 2 min: emails first, then SMS for RED alerts, then AI explanations (spec 4.1).
+  // An SMS or explanation failure must not hide the email dispatch result.
+  const isolated = async (name: string, fn: () => Promise<unknown>): Promise<unknown> => {
+    try {
+      return await fn();
+    } catch (err) {
+      logger.error(`${name} failed`, { error: errorMessage(err).slice(0, 300) });
+      return { error: errorMessage(err).slice(0, 200) };
+    }
+  };
   router.post(
     '/dispatch',
     run('dispatch', async () => {
       const dispatch = await runners.dispatch();
-      let explain: unknown;
-      try {
-        explain = await runners.explain();
-      } catch (err) {
-        logger.error('alert explanations failed', { error: errorMessage(err).slice(0, 300) });
-        explain = { error: errorMessage(err).slice(0, 200) };
-      }
-      return { dispatch, explain };
+      const sms = await isolated('RED alert SMS', runners.sms);
+      const explain = await isolated('alert explanations', runners.explain);
+      return { dispatch, sms, explain };
     }),
   );
 

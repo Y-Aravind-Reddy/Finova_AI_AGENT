@@ -108,3 +108,42 @@ fraud, money debited...), angry callers, and after 2 failed answers. Nothing is 
 
 Twilio waits about 15 s for an answer. If the free service is asleep the first call fails, which is one more
 reason to keep the 2-minute pg_cron dispatch job running.
+
+## 6. SMS for RED alerts (optional, Twilio)
+When the database creates a **RED** notification, every Active staff member of that role in the bank
+(ADMIN, FINANCE_ANALYST or SUPPORT_EXECUTIVE) with a phone number in `profiles.phone` gets one short SMS.
+Customers never get SMS from this. The text has no names, amounts or account details:
+`Finova URGENT: Emergency ticket TCK-42. Open: https://<site>/support/tickets`.
+It runs inside the existing 2-minute `/api/jobs/dispatch` job; no new cron job.
+
+1. Apply `supabase/migrations/20261222090000_red_alert_sms.sql` in the SQL editor.
+2. Render environment:
+
+   | Key | Value |
+   |---|---|
+   | `SMS_ENABLED` | `true` (master switch; anything else = no SMS) |
+   | `TWILIO_ACCOUNT_SID` | Twilio console → Account → Account SID (`AC...`) |
+   | `TWILIO_AUTH_TOKEN` | Twilio console → Account → Auth Token |
+   | `TWILIO_SMS_FROM` | the Twilio number or approved sender ID (empty = `TWILIO_PHONE_NUMBER`) |
+   | `PUBLIC_APP_URL` | the website URL, so the SMS carries a link |
+
+3. Turn it on per bank (off by default) and set the cost cap:
+   ```sql
+   UPDATE public.alert_rules SET sms_enabled = TRUE, max_sms_per_hour = 20 WHERE tenant_id = '<tenant_id>';
+   ```
+4. Give staff a phone number. `98765 43210` and `+91 98765 43210` both work (Indian numbers get `+91`):
+   ```sql
+   UPDATE public.profiles SET phone = '+919876543210' WHERE id = '<staff user id>';
+   ```
+5. Test: create a RED alert (for example a transaction above `large_txn_inr`). Within 2 minutes the dispatch
+   response shows `"sms":{"enabled":true,"claimed":1,"sent":1,...}`, and:
+   ```sql
+   SELECT status, error, count(*) FROM public.sms_deliveries GROUP BY 1, 2;
+   ```
+
+Rules: only RED notifications from the last hour; one SMS per person per notification; Twilio answering `400`
+(bad or blocked number) is final (`SKIPPED`); `401`, `429`, `5xx` and network errors are retried up to 3 times.
+Deliveries over `max_sms_per_hour` are `SKIPPED` with `Hourly SMS cap reached.`
+
+**India:** SMS to Indian numbers needs TRAI DLT registration (company, sender ID and the message template)
+before carriers deliver it. Until then, test with a Twilio trial account and your own verified number.
