@@ -72,8 +72,8 @@ Table `public.notifications` (RLS already applied: a user only gets their own ro
 
 ## 5. Admin pages
 - **`AdminAlertRulesPage.tsx`** edits `public.alert_rules` (one row per tenant; ADMIN of the tenant can read and update). Editable columns:
-  `max_txn_count_per_day, max_amount_per_day_inr, burst_count (>1), burst_window_seconds, large_txn_inr, onboarding_reminder_hours, max_onboarding_reminders (>=0), red_ticket_escalation_minutes`. All must be > 0 except where noted.
-  SMS for RED alerts: `sms_enabled` (boolean, default false: show it as a switch) and `max_sms_per_hour` (1-500). Staff need a phone number in `profiles.phone` to receive SMS. `updated_at` and `updated_by` are set by a trigger, and every change is audited.
+  `max_txn_count_per_day, max_amount_per_day_inr, burst_count (>1), burst_window_seconds, large_txn_inr, onboarding_reminder_hours, max_onboarding_reminders (>=0), red_ticket_escalation_minutes`. All must be > 0 except where noted. `updated_at` and `updated_by` are set by a trigger, and every change is audited.
+  SMS for RED alerts: `sms_enabled` (boolean, default false: show it as a switch) and `max_sms_per_hour` (1-500). Staff need a phone number in `profiles.phone` to receive SMS.
 - **`AdminAlertsPage.tsx`** lists `public.alerts`:
   `id, rule_code, severity, status (OPEN|ACKNOWLEDGED|CLOSED), customer_user_id, transaction_id, ticket_id, details, ai_explanation, created_at, alert_date, escalated_at`.
   Only `status` is updatable; acknowledging stamps `acknowledged_at` and `acknowledged_by`.
