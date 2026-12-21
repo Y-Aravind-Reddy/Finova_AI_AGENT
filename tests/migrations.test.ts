@@ -53,6 +53,10 @@ describe('supabase migrations', () => {
     expect(sql).not.toMatch(/sb_secret_[A-Za-z0-9_-]+/);
     expect(sql).not.toMatch(/service_role_key\s*[:=]/i);
   });
+
+  it.each(files)('%s: contains no email addresses (keep them in Vault)', (file) => {
+    expect(read(file)).not.toMatch(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}/);
+  });
 });
 
 describe('alert triggers migration', () => {

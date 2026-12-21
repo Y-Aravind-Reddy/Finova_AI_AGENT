@@ -236,6 +236,44 @@ GRANT INSERT (user_id, tenant_id, steps, completed, last_seen_at) ON TABLE publi
 GRANT UPDATE (steps, completed, last_seen_at) ON TABLE public.onboarding_progress TO authenticated;
 
 -- ==============================================================================
+-- 5b. Verified SUPER_ADMIN check (used by the super_admin_* policies)
+--     The one authorised email lives in Supabase Vault, never in git:
+--       SELECT vault.create_secret('<owner email>', 'finova_super_admin_email');
+--     Fails closed: without the secret no one passes.
+-- ==============================================================================
+CREATE OR REPLACE FUNCTION public.is_authorized_super_admin()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, extensions, pg_temp
+AS $$
+DECLARE
+    v_email TEXT;
+BEGIN
+    SELECT LOWER(TRIM(ds.decrypted_secret)) INTO v_email
+    FROM vault.decrypted_secrets ds
+    WHERE ds.name = 'finova_super_admin_email'
+    LIMIT 1;
+
+    IF NULLIF(v_email, '') IS NULL THEN
+        RETURN FALSE;
+    END IF;
+
+    RETURN EXISTS (
+        SELECT 1 FROM public.profiles p
+        WHERE p.id = auth.uid()
+          AND p.role::text = 'SUPER_ADMIN'
+          AND p.status::text = 'Active'
+          AND LOWER(TRIM(p.email)) = v_email
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.is_authorized_super_admin() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_authorized_super_admin() TO authenticated, service_role;
+
+-- ==============================================================================
 -- 6. Row Level Security
 -- ==============================================================================
 ALTER TABLE public.alert_rules         ENABLE ROW LEVEL SECURITY;
@@ -249,10 +287,7 @@ CREATE POLICY "super_admin_select_alert_rules" ON public.alert_rules
     FOR SELECT TO authenticated
     USING (
         (SELECT public.get_auth_role()) = 'SUPER_ADMIN'
-        AND EXISTS (SELECT 1 FROM public.profiles p
-                    WHERE p.id = (SELECT auth.uid()) AND p.role::text = 'SUPER_ADMIN'
-                      AND p.status::text = 'Active'
-                      AND LOWER(TRIM(p.email)) = '<super-admin-email>')
+        AND (SELECT public.is_authorized_super_admin())
     );
 
 DROP POLICY IF EXISTS "super_admin_update_alert_rules" ON public.alert_rules;
@@ -260,17 +295,11 @@ CREATE POLICY "super_admin_update_alert_rules" ON public.alert_rules
     FOR UPDATE TO authenticated
     USING (
         (SELECT public.get_auth_role()) = 'SUPER_ADMIN'
-        AND EXISTS (SELECT 1 FROM public.profiles p
-                    WHERE p.id = (SELECT auth.uid()) AND p.role::text = 'SUPER_ADMIN'
-                      AND p.status::text = 'Active'
-                      AND LOWER(TRIM(p.email)) = '<super-admin-email>')
+        AND (SELECT public.is_authorized_super_admin())
     )
     WITH CHECK (
         (SELECT public.get_auth_role()) = 'SUPER_ADMIN'
-        AND EXISTS (SELECT 1 FROM public.profiles p
-                    WHERE p.id = (SELECT auth.uid()) AND p.role::text = 'SUPER_ADMIN'
-                      AND p.status::text = 'Active'
-                      AND LOWER(TRIM(p.email)) = '<super-admin-email>')
+        AND (SELECT public.is_authorized_super_admin())
     );
 
 DROP POLICY IF EXISTS "admin_select_tenant_alert_rules" ON public.alert_rules;
@@ -303,10 +332,7 @@ CREATE POLICY "super_admin_select_alerts" ON public.alerts
     FOR SELECT TO authenticated
     USING (
         (SELECT public.get_auth_role()) = 'SUPER_ADMIN'
-        AND EXISTS (SELECT 1 FROM public.profiles p
-                    WHERE p.id = (SELECT auth.uid()) AND p.role::text = 'SUPER_ADMIN'
-                      AND p.status::text = 'Active'
-                      AND LOWER(TRIM(p.email)) = '<super-admin-email>')
+        AND (SELECT public.is_authorized_super_admin())
     );
 
 DROP POLICY IF EXISTS "super_admin_update_alerts" ON public.alerts;
@@ -314,17 +340,11 @@ CREATE POLICY "super_admin_update_alerts" ON public.alerts
     FOR UPDATE TO authenticated
     USING (
         (SELECT public.get_auth_role()) = 'SUPER_ADMIN'
-        AND EXISTS (SELECT 1 FROM public.profiles p
-                    WHERE p.id = (SELECT auth.uid()) AND p.role::text = 'SUPER_ADMIN'
-                      AND p.status::text = 'Active'
-                      AND LOWER(TRIM(p.email)) = '<super-admin-email>')
+        AND (SELECT public.is_authorized_super_admin())
     )
     WITH CHECK (
         (SELECT public.get_auth_role()) = 'SUPER_ADMIN'
-        AND EXISTS (SELECT 1 FROM public.profiles p
-                    WHERE p.id = (SELECT auth.uid()) AND p.role::text = 'SUPER_ADMIN'
-                      AND p.status::text = 'Active'
-                      AND LOWER(TRIM(p.email)) = '<super-admin-email>')
+        AND (SELECT public.is_authorized_super_admin())
     );
 
 DROP POLICY IF EXISTS "staff_select_tenant_alerts" ON public.alerts;

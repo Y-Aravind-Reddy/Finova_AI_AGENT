@@ -63,10 +63,7 @@ CREATE POLICY "super_admin_select_daily_reports" ON public.daily_reports
     FOR SELECT TO authenticated
     USING (
         (SELECT public.get_auth_role()) = 'SUPER_ADMIN'
-        AND EXISTS (SELECT 1 FROM public.profiles p
-                    WHERE p.id = (SELECT auth.uid()) AND p.role::text = 'SUPER_ADMIN'
-                      AND p.status::text = 'Active'
-                      AND LOWER(TRIM(p.email)) = '<super-admin-email>')
+        AND (SELECT public.is_authorized_super_admin())
     );
 
 -- ==============================================================================
