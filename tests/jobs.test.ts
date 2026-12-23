@@ -3,7 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.ts';
 import type { EmailMessage, EmailResult } from '../src/lib/email.ts';
 import type { TextGen } from '../src/jobs/ai.ts';
-import { dailyReport, fallbackReport, type DailyStats } from '../src/jobs/dailyReport.ts';
+import {
+  alertItemLine,
+  composeReportBody,
+  dailyReport,
+  fallbackReport,
+  REPORT_BODY_BUDGET,
+  type AlertItem,
+  type DailyStats,
+} from '../src/jobs/dailyReport.ts';
 import type { JobRpc } from '../src/jobs/db.ts';
 import { istDate, mapLimit } from '../src/jobs/db.ts';
 import {
@@ -13,7 +21,7 @@ import {
   type ClaimedNotification,
 } from '../src/jobs/dispatchNotifications.ts';
 import { explainAlerts } from '../src/jobs/explainAlerts.ts';
-import { fallbackReminder, onboardingReminders } from '../src/jobs/onboardingReminders.ts';
+import { fallbackReminder, onboardingReminders, reminderProblem } from '../src/jobs/onboardingReminders.ts';
 import { redTicketEscalation } from '../src/jobs/redTicketEscalation.ts';
 import type { JobRunners } from '../src/routes/jobs.ts';
 
@@ -316,6 +324,28 @@ describe('onboarding reminders', () => {
     expect(fallbackReminder(candidate)).toContain('Upload your KYC documents');
     expect(fallbackReminder(candidate)).toContain('Complete your profile details');
   });
+  it.each([
+    ['a link', 'Hi Asha, finish here: https://evil.example/login to continue setting up.'],
+    ['an email', 'Hi Asha, send your KYC documents to help@finova-mail.com today please.'],
+    ['numbers', 'Hi Asha, upload your KYC within 24 hours to keep your account active.'],
+    ['markup', 'Hi Asha, **please** upload your KYC documents to finish setting up.'],
+    ['a forbidden topic', 'Hi Asha, upload your KYC documents to raise your transfer limit.'],
+    ['an over-long text', `Hi Asha, ${'please upload your KYC documents '.repeat(30)}`],
+  ])('rejects AI reminder text with %s and sends the template instead', async (_what, text) => {
+    expect(reminderProblem(text)).not.toBeNull();
+    const db = fakeRpc({
+      onboarding_reminder_candidates: () => [candidate],
+      record_onboarding_reminder: () => 'notif-1',
+      notify_stalled_onboarding: () => ({ support_notified: 0 }),
+    });
+    await onboardingReminders({ rpc: db.rpc, ai: async () => ({ text, model: 'm' }) });
+    expect(db.of('record_onboarding_reminder')[0]!.p_body).toBe(fallbackReminder(candidate));
+  });
+
+  it('accepts a plain reminder about the missing steps', () => {
+    expect(reminderProblem('Hi Asha, you are almost done. Please upload your KYC documents and complete your profile.')).toBeNull();
+    expect(reminderProblem(fallbackReminder(candidate))).toBeNull(); // the template itself passes
+  });
 });
 
 // ------------------------------------------------------------------ daily report
@@ -360,6 +390,70 @@ describe('daily report', () => {
     expect(result).toMatchObject({ created: 1, fallback: 1, failed: 1 });
     expect(db.of('store_daily_report')[0]).toMatchObject({ p_body: fallbackReport(stats), p_model: null });
     expect(fallbackReport(stats)).toContain('Alerts: 3 (BURST 1, COUNT_LIMIT 2)');
+  });
+
+  const item = (n: number, over: Partial<AlertItem> = {}): AlertItem => ({
+    severity: 'ORANGE',
+    rule: 'COUNT_LIMIT',
+    reason: 'Daily transaction count limit crossed',
+    transaction_id: `TXN-${n}`,
+    customer: `Customer ${n}`,
+    customer_ref: `${String(n).padStart(8, '0')}-aaaa-bbbb-cccc-dddddddddddd`,
+    status: 'OPEN',
+    escalated: false,
+    ...over,
+  });
+
+  it('per-alert line has severity, reason, transaction ref, customer ref and investigation status', () => {
+    const line = alertItemLine(
+      item(1, { severity: 'RED', rule: 'LARGE_TXN', reason: 'Large transaction', status: 'ACKNOWLEDGED', escalated: true }),
+    );
+    expect(line).toBe('- RED · Large transaction · txn TXN-1 · Customer 1 (ref 00000001) · ACKNOWLEDGED, escalated');
+  });
+
+  it('appends the SQL alert lines after the AI summary; the model never sees or writes them', async () => {
+    const withItems: DailyStats = {
+      ...stats,
+      alert_items: [item(1, { severity: 'RED', rule: 'BURST', reason: 'Burst of transactions' }), item(2)],
+      alert_items_total: 2,
+    };
+    const db = fakeRpc({
+      daily_report_tenants: () => ['t1'],
+      daily_report_stats: () => withItems,
+      store_daily_report: () => 'r1',
+    });
+    const ai = vi.fn<TextGen>(async () => ({ text: 'Summary.', model: 'gemini-x' }));
+    await dailyReport({ rpc: db.rpc, ai }, '2026-12-17');
+
+    expect(ai.mock.calls[0]![0].prompt).not.toContain('"alert_items":'); // the count is fine, the list is not
+    expect(ai.mock.calls[0]![0].prompt).not.toContain('TXN-1');
+    const body = String(db.of('store_daily_report')[0]!.p_body);
+    expect(body).toBe(
+      [
+        'Summary.',
+        '',
+        'Transaction alerts (2, RED first):',
+        '- RED · Burst of transactions · txn TXN-1 · Customer 1 (ref 00000001) · OPEN',
+        '- ORANGE · Daily transaction count limit crossed · txn TXN-2 · Customer 2 (ref 00000002) · OPEN',
+      ].join('\n'),
+    );
+  });
+
+  it('keeps the body under the 2000-character notification limit and counts what did not fit', () => {
+    const many = Array.from({ length: 200 }, (_, i) => item(i + 1));
+    const body = composeReportBody('x'.repeat(5000), { ...stats, alert_items: many, alert_items_total: 350 });
+    expect(body.length).toBeLessThanOrEqual(REPORT_BODY_BUDGET);
+    const shown = body.split('\n').filter((l) => l.startsWith('- ORANGE')).length;
+    expect(shown).toBeGreaterThan(5);
+    expect(body).toContain(`…and ${350 - shown} more in Finova (Admin > Reports).`);
+    expect(body.startsWith('x'.repeat(700) + '\n')).toBe(true); // summary capped at 700
+  });
+
+  it('no transaction alerts -> says none; old database without alert_items -> summary only', () => {
+    expect(composeReportBody('S.', { ...stats, alert_items: [], alert_items_total: 0 })).toBe(
+      'S.\n\nTransaction alerts: none.',
+    );
+    expect(composeReportBody('S.', stats)).toBe('S.');
   });
 
   it('defaults to yesterday in India time', () => {

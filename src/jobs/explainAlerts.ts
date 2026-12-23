@@ -25,7 +25,7 @@ const RULE_MEANING: Record<string, string> = {
   COUNT_LIMIT: "the customer's number of transactions today went over the bank's daily count limit",
   AMOUNT_LIMIT: "the customer's total amount moved today (in INR) went over the bank's daily amount limit",
   BURST: 'the customer made many transactions within a very short time window',
-  LARGE_TXN: 'a single transaction was at or above the bank\'s large-transaction threshold (in INR)',
+  LARGE_TXN: 'a single transaction was above the bank\'s large-transaction threshold (in INR)',
   KYC_MISSING: 'the customer tried an action that needs verified KYC, but their KYC is not verified, so the action was held',
   EMERGENCY_TICKET: 'a support ticket matched emergency keywords or was marked Urgent',
 };

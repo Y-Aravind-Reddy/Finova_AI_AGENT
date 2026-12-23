@@ -69,5 +69,6 @@ SQL function `match_ai_chunks(query_embedding vector(768), match_threshold, matc
 
 ## Conventions
 - Migrations: 14-digit unique timestamp, e.g. `20261212090000_notifications.sql`; idempotent (`IF NOT EXISTS`, `CREATE OR REPLACE`).
+- Migration ownership (decision D-3, approved 2026-12-23): the main website repo `finova-ai` owns the migration history of the shared Supabase project. SQL written here is a proposal to be copied into that repo with a version that is unique across both repos; never reuse a version number that exists in either repo. See `FINOVA_DATABASE_OWNERSHIP_REPORT.md`.
 - `SECURITY DEFINER` functions must `SET search_path = public, extensions, pg_temp`.
 - Small focused changes, one build step per task. After each task: run `npm run lint`, `npm run build`, `npm test`, then summarise what changed and how to test it.

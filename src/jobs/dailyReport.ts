@@ -23,15 +23,83 @@ export interface DailyStats {
   open_red_alerts: number;
   open_red_items: { rule: string; ticket_id: string | null; transaction_id: string | null; customer: string | null }[];
   tickets: { open: number; open_urgent: number; open_unassigned: number; emergency_on_date: number };
+  /** Added by 20261223100000_daily_report_alert_items; absent until that migration is applied. */
+  alert_items?: AlertItem[];
+  alert_items_total?: number;
 }
+
+/** One transaction alert of the day, as daily_report_stats() returns it. */
+export interface AlertItem {
+  severity: string;
+  rule: string;
+  reason: string | null;
+  transaction_id: string | null;
+  customer: string | null;
+  customer_ref: string | null;
+  status: string;
+  escalated: boolean;
+}
+
+/** Notification bodies (and so the report email) are cut at 2000 characters by create_notification(). */
+export const REPORT_BODY_BUDGET = 1900;
+const SUMMARY_MAX = 700;
 
 export const MAIN_AGENT_REPORT_SYSTEM = [
   'You are the Main Agent of Finova, a banking platform. Write the daily operations report for the bank admin and finance team.',
   'Use ONLY the numbers and names in the STATS JSON. Never invent, estimate or recalculate numbers.',
   'Structure: one summary sentence; then short lines for Alerts, Customers to review (top customers), Open RED items, Support tickets;',
   'end with at most 2 suggested follow-ups based only on the stats. If a section has nothing, say "None".',
-  'Plain text with simple "-" bullets, no markdown headings or bold. Maximum 1200 characters.',
+  'Do not list individual alerts: the system appends the per-alert lines (severity, transaction, customer, reason, status) itself.',
+  'Plain text with simple "-" bullets, no markdown headings or bold. Maximum 600 characters.',
 ].join(' ');
+
+/** Short, stable customer reference for staff (first block of the profile id). */
+function customerRef(ref: string | null): string {
+  return ref ? ref.slice(0, 8) : '-';
+}
+
+/** "- RED · Large transaction · txn TXN-1 · Asha (ref 1a2b3c4d) · OPEN, escalated" */
+export function alertItemLine(a: AlertItem): string {
+  const status = `${a.status || 'OPEN'}${a.escalated ? ', escalated' : ''}`;
+  return [
+    `- ${a.severity}`,
+    a.reason || a.rule,
+    `txn ${a.transaction_id || '-'}`,
+    `${a.customer || 'Unknown customer'} (ref ${customerRef(a.customer_ref)})`,
+    status,
+  ].join(' · ');
+}
+
+/**
+ * The report body: the summary (AI or numbers-only), then the per-alert lines built here from
+ * the SQL rows, so severity / transaction / customer / reason / status never depend on the model.
+ * Lines are added until the 2000-character notification limit; the rest is counted.
+ */
+export function composeReportBody(summary: string, s: DailyStats, budget = REPORT_BODY_BUDGET): string {
+  const head = summary.trim().slice(0, SUMMARY_MAX);
+  const items = s.alert_items;
+  if (!Array.isArray(items)) return head; // migration 20261223100000 not applied yet
+  const total = Math.max(Number(s.alert_items_total) || 0, items.length);
+  if (total === 0) return `${head}\n\nTransaction alerts: none.`;
+
+  let body = `${head}\n\nTransaction alerts (${total}, RED first):`;
+  let shown = 0;
+  for (const item of items) {
+    const line = `\n${alertItemLine(item)}`;
+    const remainingNote = `\n- …and ${total - shown - 1} more in Finova (Admin > Reports).`;
+    if (body.length + line.length + (shown + 1 < total ? remainingNote.length : 0) > budget) break;
+    body += line;
+    shown++;
+  }
+  if (shown < total) body += `\n- …and ${total - shown} more in Finova (Admin > Reports).`;
+  return body;
+}
+
+/** What the model sees: the numbers only, not the (possibly long) per-alert list. */
+export function statsForModel(s: DailyStats): Omit<DailyStats, 'alert_items'> {
+  const { alert_items: _items, ...rest } = s;
+  return rest;
+}
 
 export function fallbackReport(s: DailyStats): string {
   const rules = Object.entries(s.alerts_by_rule || {})
@@ -83,10 +151,10 @@ export async function dailyReport(
       try {
         const out = await ai({
           system: MAIN_AGENT_REPORT_SYSTEM,
-          prompt: `STATS: ${JSON.stringify(stats)}`,
+          prompt: `STATS: ${JSON.stringify(statsForModel(stats))}`,
           tier: 'main',
         });
-        body = out.text.trim().slice(0, 4000);
+        body = out.text.trim();
         model = out.model;
       } catch (err) {
         fallback++;
@@ -96,7 +164,7 @@ export async function dailyReport(
       const id = await rpc<string | null>('store_daily_report', {
         p_tenant_id: tenant,
         p_date: date,
-        p_body: body,
+        p_body: composeReportBody(body, stats),
         p_stats: stats,
         p_model: model,
       });

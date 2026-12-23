@@ -19,6 +19,15 @@ import { ConfigError } from '../lib/supabase.ts';
  */
 
 export const MAX_MESSAGE_CHARS = 4000;
+
+export const EMPTY_ANSWER = "Sorry, I couldn't find an answer to that. Please try rephrasing.";
+export const POLICY_FALLBACK_ANSWER =
+  "I can't look up the bank's policy documents right now. Please try again in a few minutes, or contact your bank for help.";
+
+/** Used only when the model returned no text: a failed policy search gets its own honest message. */
+export function fallbackAnswer(result: AgentResult): string {
+  return result.steps.some((s) => s.tool === 'search_policy' && !s.ok) ? POLICY_FALLBACK_ANSWER : EMPTY_ANSWER;
+}
 export const RATE_LIMIT_PER_MIN = 10;
 const HISTORY_MESSAGES = 10;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -214,7 +223,7 @@ export function createAgentsRouter(deps: AgentsDeps = {}): Router {
           generate,
           agents: AGENTS,
         });
-        if (!result.answer) result.answer = "Sorry, I couldn't find an answer to that. Please try rephrasing.";
+        if (!result.answer) result.answer = fallbackAnswer(result);
 
         // Model answers only (our own fixed refusal texts name what they refuse).
         const post = checkAnswer(a.role, result.answer, a.email);

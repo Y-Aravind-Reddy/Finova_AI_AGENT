@@ -22,6 +22,25 @@ function functionHeaders(sql: string): { name: string; header: string }[] {
   return out;
 }
 
+/** Body of `CREATE OR REPLACE FUNCTION public.<fn>(` up to its closing `$$;` (LF line ends). */
+function fnBody(text: string, fn: string): string {
+  const src = text.replace(/\r\n/g, '\n');
+  const start = src.indexOf(`CREATE OR REPLACE FUNCTION public.${fn}(`);
+  if (start < 0) throw new Error(`function ${fn} not found`);
+  return src.slice(start, src.indexOf('\n$$;', start));
+}
+
+/**
+ * Lines of `before` that are not found, in order, in `after`. Empty = the redefinition only ADDS
+ * lines, so a copied function cannot silently change a rule.
+ */
+function removedLines(before: string, after: string): string[] {
+  const old = before.split('\n');
+  let i = 0;
+  for (const line of after.split('\n')) if (i < old.length && line === old[i]) i++;
+  return old.slice(i);
+}
+
 describe('supabase migrations', () => {
   it('exist and use unique 14-digit timestamps', () => {
     expect(files.length).toBeGreaterThan(0);
@@ -88,6 +107,83 @@ describe('alert triggers migration', () => {
       const end = body.indexOf('$$;', body.indexOf('AS $$') + 5);
       expect(body.slice(0, end)).toMatch(/EXCEPTION\s+WHEN\s+OTHERS\s+THEN\s+RAISE\s+WARNING/i);
     }
+  });
+});
+
+describe('rule engine hardening migration', () => {
+  const original = read(files.find((f) => f.endsWith('_alert_triggers.sql'))!);
+  const sql = read(files.find((f) => f.endsWith('_rule_engine_hardening.sql'))!);
+
+  const RULE_FNS = ['transactions_alert_check', 'support_tickets_auto_assign', 'support_ticket_events'];
+
+  it.each(RULE_FNS)('%s keeps every original line, in order (only additions, except approved D-1)', (fn) => {
+    // The only approved change to an original line is the LARGE_TXN comparison (decision D-1).
+    const approved = fnBody(original, fn).replace(
+      '                IF v_amount_inr >= r.large_txn_inr THEN',
+      '                IF v_amount_inr > r.large_txn_inr THEN  -- D-1: strictly above the limit',
+    );
+    expect(removedLines(approved, fnBody(sql, fn))).toEqual([]);
+  });
+
+  it('LARGE_TXN fires only strictly above the limit (D-1)', () => {
+    const body = fnBody(sql, 'transactions_alert_check');
+    expect(body).toMatch(/IF v_amount_inr > r\.large_txn_inr THEN/);
+    expect(body).not.toMatch(/v_amount_inr >= r\.large_txn_inr/);
+  });
+
+  it.each(RULE_FNS)('%s records a durable RULE_ENGINE_ERROR and still never blocks', (fn) => {
+    const body = fnBody(sql, fn);
+    expect(body).toMatch(/EXCEPTION\s+WHEN\s+OTHERS\s+THEN\s+RAISE\s+WARNING[^;]*;\s+PERFORM public\.record_rule_engine_error\(/);
+    expect(body).not.toMatch(/\bRAISE\s+EXCEPTION\b/i);
+  });
+
+  it('the error recorder itself can never raise and is not callable by app users', () => {
+    const body = fnBody(sql, 'record_rule_engine_error');
+    expect(body).toMatch(/EXCEPTION\s+WHEN\s+OTHERS\s+THEN\s+RAISE\s+WARNING/);
+    expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.record_rule_engine_error\([^)]*\) FROM PUBLIC, anon, authenticated;/);
+  });
+
+  it('auto-assign takes a per-tenant lock BEFORE counting open tickets', () => {
+    const body = fnBody(sql, 'support_tickets_auto_assign');
+    const lock = body.indexOf("pg_advisory_xact_lock(hashtext('finova_ticket_assign:' || NEW.tenant_id))");
+    expect(lock).toBeGreaterThan(0);
+    expect(lock).toBeLessThan(body.indexOf('open_count'));
+  });
+
+  it('audits ticket status changes and reassignment', () => {
+    const body = fnBody(sql, 'support_ticket_events');
+    expect(body).toContain("'TICKET_STATUS_CHANGED'");
+    expect(body).toContain("'TICKET_REASSIGNED'");
+    expect(body).toMatch(/NEW\.status IS DISTINCT FROM OLD\.status/);
+    expect(body).toMatch(/NEW\.assigned_executive IS DISTINCT FROM OLD\.assigned_executive/);
+  });
+});
+
+describe('daily report alert items migration', () => {
+  const original = read(files.find((f) => f.endsWith('_jobs_and_cron.sql'))!);
+  const sql = read(files.find((f) => f.endsWith('_daily_report_alert_items.sql'))!);
+  const body = fnBody(sql, 'daily_report_stats');
+
+  it('daily_report_stats keeps every original line, in order (only additions)', () => {
+    expect(removedLines(fnBody(original, 'daily_report_stats'), body)).toEqual([]);
+  });
+
+  it('returns per-alert severity, transaction ref, customer ref, reason and status', () => {
+    for (const key of ["'alert_items'", "'alert_items_total'", "'severity'", "'transaction_id'", "'customer_ref'", "'reason'", "'status'"]) {
+      expect(body).toContain(key);
+    }
+  });
+
+  it('lists transaction rules only (the report also goes to FINANCE_ANALYST) and caps the list', () => {
+    const lists = [...body.matchAll(/rule_code IN \(([^)]*)\)/g)].map((m) => m[1]);
+    expect(lists.length).toBeGreaterThanOrEqual(2);
+    for (const l of lists) expect(l).toBe("'COUNT_LIMIT', 'AMOUNT_LIMIT', 'BURST', 'LARGE_TXN'");
+    expect(body).toMatch(/LIMIT 200/);
+  });
+
+  it('stays callable only by service_role', () => {
+    expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.daily_report_stats\(TEXT, DATE\) FROM PUBLIC, anon, authenticated;/);
+    expect(sql).toMatch(/GRANT EXECUTE ON FUNCTION public\.daily_report_stats\(TEXT, DATE\) TO service_role;/);
   });
 });
 
