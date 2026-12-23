@@ -53,6 +53,25 @@ export const CUSTOMER_AGENT_SYSTEM = [
   'Do not mention anything except the customer first name and the missing steps given to you.',
 ].join(' ');
 
+/**
+ * The reminder goes to a customer (in-app + email), so the AI text must stay inside its brief:
+ * plain sentences about the missing steps. Anything else -> the fixed template is used instead.
+ * Returns the reason it was rejected, or null when it is fine.
+ */
+export function reminderProblem(text: string): string | null {
+  const t = text.trim();
+  if (t.length < 20) return 'too short';
+  if (t.length > 600) return 'too long';
+  if (/https?:\/\/|www\.|\b[a-z0-9-]+\.(com|in|net|org|io|co)\b/i.test(t)) return 'contains a link';
+  if (/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(t)) return 'contains an email address';
+  if (/\d/.test(t)) return 'contains numbers'; // no amounts, limits, deadlines or phone numbers
+  if (/[<>#*`|_\[\]{}]/.test(t)) return 'contains markup';
+  if (/\b(limit|threshold|risk|score|fraud|approv\w*|guarantee\w*|loan|interest|password|otp|pin)\b/i.test(t)) {
+    return 'mentions a forbidden topic';
+  }
+  return null;
+}
+
 export interface OnboardingDeps {
   rpc?: JobRpc;
   ai?: TextGen;
@@ -77,7 +96,9 @@ export async function onboardingReminders(
         prompt: `Customer first name: ${firstName(c.name)}\nMissing steps:\n${c.missing_steps.map((s) => `- ${stepLabel(s)}`).join('\n')}`,
         tier: 'fast',
       });
-      if (text.trim()) body = clip(text, 600);
+      const problem = reminderProblem(text);
+      if (problem) logger.warn('onboarding reminder AI text rejected; using template', { problem });
+      else body = clip(text, 600);
     } catch (err) {
       logger.warn('onboarding reminder text fell back to template', { error: errorMessage(err).slice(0, 200) });
     }

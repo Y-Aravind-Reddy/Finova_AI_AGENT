@@ -6,7 +6,8 @@ import type { AuthContext, AuthResult, Role } from '../src/auth.ts';
 import { checkAnswer, checkQuestion, CUSTOMER_REFUSAL, CUSTOMER_SAFE_FALLBACK, OUT_OF_SCOPE } from '../src/agents/guardrail.ts';
 import { agentForRole, AGENTS } from '../src/agents/router.ts';
 import { MAX_TOOL_CALLS, runAgent, type Generate, type ModelResponse } from '../src/agents/runAgent.ts';
-import { CUSTOMER_REVIEW_TEXT, ROLE_TOOLS, sameTenant, TOOLS } from '../src/agents/tools.ts';
+import { CUSTOMER_REVIEW_TEXT, POLICY_UNAVAILABLE, ROLE_TOOLS, sameTenant, TOOLS } from '../src/agents/tools.ts';
+import { EMPTY_ANSWER, POLICY_FALLBACK_ANSWER } from '../src/routes/agents.ts';
 import type { ToolContext } from '../src/agents/types.ts';
 import { fakeSupabase } from './helpers/fakeSupabase.ts';
 
@@ -195,6 +196,17 @@ describe('tools', () => {
     expect(db.rpcCalls).toEqual([{ fn: 'agent_raise_ticket', args: { p_subject: 'Card blocked', p_description: 'My card does not work' } }]);
   });
 
+  it('search_policy: embedding or database failure -> one fixed "unavailable" instruction, no raw error', async () => {
+    const down = ctxFor('CUSTOMER');
+    down.ctx.embed = async () => Promise.reject(new Error('gemini 503 secret-detail'));
+    await expect(TOOLS.search_policy!.handler({ query: 'fees' }, down.ctx)).rejects.toThrow(POLICY_UNAVAILABLE);
+
+    const noRpc = ctxFor('CUSTOMER'); // fake database has no match_ai_chunks -> RPC error
+    const err = await TOOLS.search_policy!.handler({ query: 'fees' }, noRpc.ctx).catch((e: Error) => e);
+    expect((err as Error).message).toBe(POLICY_UNAVAILABLE);
+    expect((err as Error).message).not.toContain('match_ai_chunks');
+  });
+
   it('bad arguments become ToolErrors, not crashes', async () => {
     const { ctx } = ctxFor('FINANCE_ANALYST');
     await expect(TOOLS.list_alerts!.handler({ date: '18/12/2026' }, ctx)).rejects.toThrow('date must be');
@@ -315,6 +327,25 @@ describe('/api/agents/*', () => {
     expect(db.tables.ai_chat_threads![0]).toMatchObject({ user_id: ME, tenant_id: TENANT });
     expect(db.tables.ai_chat_messages!.map((m) => m.role)).toEqual(['user', 'assistant']);
     expect(db.rpcCalls.map((c) => c.fn)).toEqual(['check_ai_rate_limit_v218', 'agent_audit']);
+  });
+
+  it('RAG down and the model says nothing -> fixed policy-unavailable answer; the model was told not to guess', async () => {
+    const model = scripted(callTool('search_policy', { query: 'card fees' }), say(''));
+    const { app } = appAs('CUSTOMER', { generate: model.generate });
+    const res = await request(app).post('/api/agents/chat').send({ message: 'What are the card fees?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.answer).toBe(POLICY_FALLBACK_ANSWER);
+    expect(res.body.steps).toEqual([expect.objectContaining({ tool: 'search_policy', ok: false })]);
+    expect(res.body.sources).toEqual([]);
+    const told = model.calls[1]!.contents.at(-1)!.parts![0]!.functionResponse!.response as { result: { error: string } };
+    expect(told.result.error).toBe(POLICY_UNAVAILABLE);
+  });
+
+  it('empty model answer without a failed policy search -> the generic fallback', async () => {
+    const { app } = appAs('CUSTOMER', { generate: scripted(say('')).generate });
+    const res = await request(app).post('/api/agents/chat').send({ message: 'hello?' });
+    expect(res.body.answer).toBe(EMPTY_ANSWER);
   });
 
   it('customer asking "show me fraud thresholds" is refused without calling the model', async () => {

@@ -324,4 +324,112 @@ describe.skipIf(!DB_URL)('alert triggers (database)', () => {
     expect(rows.map((r) => r.action)).toContain('ALERT_CREATED_LARGE_TXN');
     expect(rows.map((r) => r.action)).toContain('NOTIFICATION_CREATED');
   });
+
+  // ---------------------------------------------------------------- boundaries
+  it('daily amount: exactly the limit -> no alert; one rupee more -> AMOUNT_LIMIT', async () => {
+    await insertTxn(fx.customer, fx.tenantA, 150_000);
+    await insertTxn(fx.customer, fx.tenantA, 50_000); // total = 2,00,000 (limit), not above
+    expect(await alerts(fx.customer, 'AMOUNT_LIMIT')).toHaveLength(0);
+
+    await insertTxn(fx.customer, fx.tenantA, 1);
+    expect(await alerts(fx.customer, 'AMOUNT_LIMIT')).toEqual([{ rule_code: 'AMOUNT_LIMIT', severity: 'ORANGE' }]);
+  });
+
+  it('large transaction boundary (D-1): exactly the limit -> no alert; one paisa above -> LARGE_TXN', async () => {
+    await q(`UPDATE public.alert_rules SET max_amount_per_day_inr = 100000000 WHERE tenant_id = $1`, [fx.tenantA]);
+    await insertTxn(fx.customer, fx.tenantA, 1_000_000);
+    expect(await alerts(fx.customer, 'LARGE_TXN')).toHaveLength(0);
+    await insertTxn(fx.customer2, fx.tenantA, 1_000_000.01);
+    expect(await alerts(fx.customer2, 'LARGE_TXN')).toHaveLength(1);
+  });
+
+  // ---------------------------------------------------------------- phase 1 hardening (20261223090000)
+  it('assigns each new ticket to the executive with the fewest open tickets', async () => {
+    await createUser(fx.tenantA, 'SUPPORT_EXECUTIVE', 'Zoe Support');
+    const ids = [];
+    for (let i = 0; i < 4; i++) ids.push(await insertTicket(fx.customer, fx.tenantA, { subject: `Question ${i}` }));
+    const rows = await q<{ assigned_executive: string; n: string }>(
+      `SELECT assigned_executive, count(*) AS n FROM public.support_tickets
+        WHERE ticket_id = ANY($1) GROUP BY assigned_executive ORDER BY assigned_executive`,
+      [ids],
+    );
+    expect(rows.map((r) => `${r.assigned_executive}:${r.n}`)).toEqual(['Sam Support:2', 'Zoe Support:2']);
+  });
+
+  it('ticket assignment takes a per-tenant lock: waits for its own bank, never for another bank', async () => {
+    // A second session takes the same advisory lock a concurrent ticket insert would hold.
+    // Nothing is committed: the second session only locks and rolls back.
+    const [{ pid }] = await q<{ pid: number }>(`SELECT pg_backend_pid() AS pid`);
+    const other = new pg.Client({ connectionString: DB_URL });
+    await other.connect();
+    const lockTenant = (t: string) =>
+      other.query(`SELECT pg_advisory_xact_lock(hashtext('finova_ticket_assign:' || $1::text))`, [t]);
+    /** Deterministic: is THIS test's session waiting on an advisory lock right now? */
+    const mainIsWaiting = async () =>
+      (
+        await other.query<{ n: string }>(
+          `SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND pid = $1`,
+          [pid],
+        )
+      ).rows[0]!.n !== '0';
+    const within = <T>(p: Promise<T>, ms: number) =>
+      Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`still blocked after ${ms} ms`)), ms))]);
+
+    try {
+      await other.query('BEGIN');
+
+      // 1. Bank B's lock does not block a bank A ticket (the lock is per tenant, not global).
+      await lockTenant(fx.tenantB);
+      await within(insertTicket(fx.customer, fx.tenantA, { subject: 'Question A' }), 5_000);
+
+      // 2. Bank A's lock does block a bank A ticket until it is released.
+      await lockTenant(fx.tenantA);
+      const pending = insertTicket(fx.customer, fx.tenantA, { subject: 'Question A2' });
+      let waiting = false;
+      for (let i = 0; i < 50 && !waiting; i++) {
+        waiting = await mainIsWaiting();
+        if (!waiting) await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(waiting).toBe(true);
+
+      await other.query('ROLLBACK'); // releases both locks
+      await within(pending, 5_000);
+    } finally {
+      await other.query('ROLLBACK').catch(() => undefined);
+      await other.end();
+    }
+  });
+
+  it('audits ticket status changes and reassignment', async () => {
+    const ticketId = await insertTicket(fx.customer, fx.tenantA, { subject: 'Statement copy' });
+    await q(`UPDATE public.support_tickets SET status = 'In Progress' WHERE ticket_id = $1`, [ticketId]);
+    await q(`UPDATE public.support_tickets SET assigned_executive = 'Ada Admin' WHERE ticket_id = $1`, [ticketId]);
+    await q(`UPDATE public.support_tickets SET csat_rating = 4 WHERE ticket_id = $1`, [ticketId]); // no audit row
+
+    const rows = await q<{ action: string; target: string }>(
+      `SELECT action, target FROM public.audit_logs
+        WHERE action IN ('TICKET_STATUS_CHANGED', 'TICKET_REASSIGNED') AND target LIKE $1`,
+      [`ticket:${ticketId} %`],
+    );
+    expect(rows.map((r) => r.action).sort()).toEqual(['TICKET_REASSIGNED', 'TICKET_STATUS_CHANGED']);
+    expect(rows.find((r) => r.action === 'TICKET_STATUS_CHANGED')!.target).toContain('Open -> In Progress');
+  });
+
+  it('a failing rule check never blocks the transaction and leaves a RULE_ENGINE_ERROR audit row', async () => {
+    // Break currency conversion for this test transaction only (DDL rolls back with it).
+    await q(`CREATE OR REPLACE FUNCTION public.amount_to_inr(p_amount NUMERIC, p_currency TEXT)
+             RETURNS NUMERIC LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'simulated failure'; END $$`);
+    await insertTxn(fx.customer, fx.tenantA, 1_500_000); // must not throw
+
+    const [{ n }] = await q<{ n: string }>(`SELECT count(*) AS n FROM public.transactions WHERE user_id = $1`, [fx.customer]);
+    expect(Number(n)).toBe(1);
+    expect(await alerts(fx.customer)).toHaveLength(0);
+
+    const errors = await q<{ target: string }>(
+      `SELECT target FROM public.audit_logs WHERE tenant_id = $1 AND action = 'RULE_ENGINE_ERROR'`,
+      [fx.tenantA],
+    );
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.target).toMatch(/^transactions_alert_check txn:TXN-T-.* simulated failure/);
+  });
 });

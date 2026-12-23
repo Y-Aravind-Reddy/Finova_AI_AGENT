@@ -232,6 +232,34 @@ describe.skipIf(!DB_URL)('job functions (database)', () => {
     expect(visible).toHaveLength(0);
   });
 
+  it('daily report stats list each transaction alert (RED first) and leave out ticket / KYC alerts', async () => {
+    const date = await one<string>(`SELECT ((timezone('Asia/Kolkata', now()))::date)::text AS v`);
+    const orangeTxn = `TXN-J-${randomUUID()}`;
+    const redTxn = `TXN-J-${randomUUID()}`;
+    await one(`SELECT public.raise_alert($1, $2, 'COUNT_LIMIT', 'ORANGE', $3, NULL, '{}'::jsonb) AS v`, [tenant, customer, orangeTxn]);
+    await one(`SELECT public.raise_alert($1, $2, 'LARGE_TXN', 'RED', $3, NULL, '{}'::jsonb) AS v`, [tenant, customer, redTxn]);
+    await one(`SELECT public.raise_alert($1, $2, 'EMERGENCY_TICKET', 'RED', NULL, 'TCK-J-1', '{}'::jsonb) AS v`, [tenant, customer]);
+    await one(`SELECT public.raise_alert($1, $2, 'KYC_MISSING', 'ORANGE', NULL, NULL, '{}'::jsonb) AS v`, [tenant, customer]);
+
+    type Item = { severity: string; rule: string; reason: string; transaction_id: string; customer: string; customer_ref: string; status: string; escalated: boolean };
+    const stats = await one<{ alert_items: Item[]; alert_items_total: number }>(
+      `SELECT public.daily_report_stats($1, $2::date) AS v`,
+      [tenant, date],
+    );
+    expect(stats.alert_items_total).toBe(2);
+    expect(stats.alert_items.map((i) => `${i.severity}:${i.rule}:${i.transaction_id}`)).toEqual([
+      `RED:LARGE_TXN:${redTxn}`,
+      `ORANGE:COUNT_LIMIT:${orangeTxn}`,
+    ]);
+    expect(stats.alert_items[0]).toMatchObject({
+      reason: 'Large transaction',
+      customer: 'Asha Customer',
+      customer_ref: customer,
+      status: 'OPEN',
+      escalated: false,
+    });
+  });
+
   // ---------------------------------------------------------------- RED alert SMS
   describe('RED alert SMS', () => {
     type Claimed = { id: string; notification_id: string; phone: string | null; attempt: number };

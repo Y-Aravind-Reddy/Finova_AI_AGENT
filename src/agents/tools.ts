@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Role } from '../auth.ts';
+import { errorMessage, logger } from '../lib/logger.ts';
 import type { AgentName, AgentSource, ToolContext, ToolDef } from './types.ts';
 
 /**
@@ -27,6 +28,14 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export const CUSTOMER_REVIEW_TEXT = 'Your transaction is under routine review.';
+
+/**
+ * What the model is told when policy search (embedding or match_ai_chunks) fails. It must not
+ * answer policy questions from memory. The raw error stays in the server log.
+ */
+export const POLICY_UNAVAILABLE =
+  "Policy search is unavailable right now. Tell the user you cannot look up the bank's policy documents at the moment, " +
+  'do not answer the policy question from memory, and suggest trying again in a few minutes or contacting the bank.';
 
 // ------------------------------------------------------------------ helpers
 function db(ctx: ToolContext): SupabaseClient {
@@ -96,13 +105,20 @@ const searchPolicy: ToolDef = {
   async handler(args, ctx) {
     const query = str(args.query, 500);
     if (!query) throw new ToolError('query is required.');
-    const embedding = await ctx.embed(query);
-    const { data, error } = await db(ctx).rpc('match_ai_chunks', {
-      query_embedding: JSON.stringify(embedding),
-      match_threshold: 0.5,
-      match_count: 5,
-    });
-    if (error) throw new ToolError(`Policy search failed: ${error.message}`);
+    let data: unknown;
+    try {
+      const embedding = await ctx.embed(query);
+      const res = await db(ctx).rpc('match_ai_chunks', {
+        query_embedding: JSON.stringify(embedding),
+        match_threshold: 0.5,
+        match_count: 5,
+      });
+      if (res.error) throw new Error(res.error.message);
+      data = res.data;
+    } catch (err) {
+      logger.warn('policy search unavailable', { error: errorMessage(err).slice(0, 200) });
+      throw new ToolError(POLICY_UNAVAILABLE);
+    }
     const chunks = ((data as Record<string, unknown>[] | null) ?? []).filter(
       (c) => c.tenant_id === undefined || c.tenant_id === ctx.auth.tenantId,
     );
