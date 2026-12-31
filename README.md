@@ -14,7 +14,7 @@ Live service: **https://finova-ai-agent.onrender.com** (`GET /health`)
 | **Alert rules** | Database triggers in Supabase flag risky transactions, emergency support tickets and missing KYC. They keep working while Render sleeps. |
 | **Notifications** | In-app notifications through Supabase Realtime, emails through Resend, and SMS through Twilio for RED alerts (staff only, off by default). |
 | **Scheduled jobs** | `pg_cron` calls `/api/jobs/*` on a schedule: email dispatch, AI explanations of alerts, RED alert escalation, onboarding reminders and the daily report. |
-| **Voice agent** (optional) | A Twilio phone line that answers questions about public bank policies only. Turned off unless `VOICE_AGENT_ENABLED=true`. |
+| **Voice agent** (optional) | A Twilio phone line. Answers public policy questions, answers account questions after an SMS code, transfers to a person, saves a call summary and opens a ticket when nobody could help. Turned off unless `VOICE_AGENT_ENABLED=true`. |
 
 The AI only explains, summarises, classifies text and drafts messages. Limits and thresholds are always decided by SQL and code rules.
 
@@ -47,7 +47,7 @@ Supabase (shared) ── triggers create alerts + notifications
 | POST | `/api/jobs/red-ticket-escalation` | pg_cron | escalate RED alerts that were not acknowledged |
 | POST | `/api/jobs/onboarding-reminders` | pg_cron | remind customers who have not finished sign-up |
 | POST | `/api/jobs/daily-report` | pg_cron | the daily report for each bank |
-| POST | `/api/voice/incoming`, `/api/voice/respond` | Twilio | the voice agent (when enabled) |
+| POST | `/api/voice/incoming`, `/respond`, `/otp`, `/dialed`, `/status` | Twilio | the voice agent (when enabled) |
 
 `/api/agents/*` needs `Authorization: Bearer <Supabase access token>`. `/api/jobs/*` needs the `x-cron-secret` header.
 The full contract for the website is in [docs/STEP8_MAIN_WEBSITE.md](docs/STEP8_MAIN_WEBSITE.md).
