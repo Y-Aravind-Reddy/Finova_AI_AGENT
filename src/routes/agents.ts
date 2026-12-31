@@ -2,9 +2,9 @@ import type { Content } from '@google/genai';
 import { Router, type Request, type RequestHandler } from 'express';
 import { authenticate, getAuth, type AuthContext, type AuthResult } from '../auth.ts';
 import { checkAnswer, checkQuestion } from '../agents/guardrail.ts';
-import { AGENTS, agentForRole } from '../agents/router.ts';
+import { AGENTS, agentForRole, agentsForRole } from '../agents/router.ts';
 import { geminiGenerate, runAgent, uniqueSources, type Generate } from '../agents/runAgent.ts';
-import type { AgentResult } from '../agents/types.ts';
+import type { AgentName, AgentResult } from '../agents/types.ts';
 import { embedText768 } from '../lib/gemini.ts';
 import { errorMessage, logger } from '../lib/logger.ts';
 import { ConfigError } from '../lib/supabase.ts';
@@ -14,8 +14,11 @@ import { ConfigError } from '../lib/supabase.ts';
  * profiles via the verified token (CLAUDE.md rule 1); every database call uses the
  * caller's own client so RLS applies (rule 2). No service role here (rule 3).
  *
- *   GET  /api/agents/me    -> { role, agent, label, tools[] }
- *   POST /api/agents/chat  { message, thread_id? } -> { answer, steps[], sources[], thread_id, agent }
+ *   GET  /api/agents/me    -> { role, agent, label, tools[], agents[{ name, label }] }
+ *   POST /api/agents/chat  { message, thread_id?, agent? } -> { answer, steps[], sources[], thread_id, agent }
+ *
+ * `agent` lets an ADMIN talk to a specialist (e.g. compliance) directly. It can only pick
+ * from the agents the verified role already has; it never adds rights.
  */
 
 export const MAX_MESSAGE_CHARS = 4000;
@@ -175,12 +178,18 @@ export function createAgentsRouter(deps: AgentsDeps = {}): Router {
   router.get('/me', (_req, res) => {
     const a = getAuth(res);
     const agent = agentForRole(a.role);
-    res.json({ role: a.role, agent: agent.name, label: agent.label, tools: agent.tools });
+    res.json({
+      role: a.role,
+      agent: agent.name,
+      label: agent.label,
+      tools: agent.tools,
+      agents: agentsForRole(a.role).map((name) => ({ name, label: AGENTS[name].label })),
+    });
   });
 
   router.post('/chat', async (req, res) => {
     const a = getAuth(res);
-    const body = (req.body ?? {}) as { message?: unknown; thread_id?: unknown };
+    const body = (req.body ?? {}) as { message?: unknown; thread_id?: unknown; agent?: unknown };
     const message = typeof body.message === 'string' ? body.message.trim() : '';
     const threadId = body.thread_id === undefined || body.thread_id === null ? undefined : body.thread_id;
 
@@ -197,12 +206,22 @@ export function createAgentsRouter(deps: AgentsDeps = {}): Router {
       return;
     }
 
+    const wanted = body.agent === undefined || body.agent === null ? agentForRole(a.role).name : body.agent;
+    if (typeof wanted !== 'string' || !Object.hasOwn(AGENTS, wanted)) {
+      res.status(400).json({ error: 'Bad Request', details: 'Unknown agent.' });
+      return;
+    }
+    if (!agentsForRole(a.role).includes(wanted as AgentName)) {
+      res.status(403).json({ error: 'Forbidden', details: 'Your role cannot use this agent.' });
+      return;
+    }
+    const agent = AGENTS[wanted as AgentName];
+
     if (!limiter.take(a.userId) || !(await databaseAllows(a))) {
       res.status(429).json({ error: 'Too Many Requests', details: 'Please wait a minute before asking again.' });
       return;
     }
 
-    const agent = agentForRole(a.role);
     try {
       const thread = await loadOrCreateThread(a, threadId, message, agent.name);
       if (thread.notFound) {

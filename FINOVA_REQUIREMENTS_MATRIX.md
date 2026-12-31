@@ -13,7 +13,7 @@ Percentages in the summary are computed from these rows, not from files.
 | UNSAFE | Implemented with a security or reliability defect |
 | UNVERIFIED | Implemented (code-reviewed), but correctness depends on runtime database behaviour that **no executed test covered**. `tests/db/*` cover most of these but were skipped (no `TEST_DATABASE_URL`) |
 
-`Baseline` = state at commit `411b80c`. `Now` = state after the changes made in this session (see `FINOVA_IMPLEMENTATION_LOG.md`).
+`Baseline` = state at commit `411b80c`. `Now` = state at `main` `defb6ba` (final verification 2026-12-24, see `FINOVA_FINAL_COMPLETION_REPORT.md`).
 
 ## Main Agent
 
@@ -76,7 +76,7 @@ Percentages in the summary are computed from these rows, not from files.
 
 | ID | Requirement | Baseline | Now | Evidence / notes |
 |---|---|---|---|---|
-| R38 | Accessible to authorised KYC / compliance personnel | PARTIAL | PARTIAL | no such role; ADMIN via `ask_agent` only (Audit M-8, D-2) |
+| R38 | Accessible to authorised KYC / compliance personnel | PARTIAL | PARTIAL | ADMIN directly (chat `agent: "compliance"`) or via `ask_agent`; no separate role (D-2 on hold) |
 | R39 | Transfers, card ops, large payments blocked without KYC | MISSING | MISSING | no server-side operation exists to guard; browser-only check (Audit C-1) |
 | R40 | Enforcement is database-side, not AI | PARTIAL | PARTIAL | `assert_kyc_verified` / `kyc_gate_check` exist; not wired to any operation |
 | R41 | Customer told to upload documents | UNVERIFIED | UNVERIFIED | `kyc_gate_check` notification |
@@ -125,8 +125,8 @@ Percentages in the summary are computed from these rows, not from files.
 
 | ID | Requirement | Baseline | Now | Evidence / notes |
 |---|---|---|---|---|
-| R67 | `GET /health` | PASS | PASS | `tests/health.test.ts` |
-| R68 | Job endpoints require secret | PASS | PASS | 401 on missing/wrong/unset secret; tests |
+| R67 | `GET /health` | PASS | PASS | `tests/health.test.ts`; 2026-12-24 runtime: built server started, `GET /health` → 200 `{"status":"ok"}` |
+| R68 | Job endpoints require secret | PASS | PASS | 401 on missing/wrong/unset secret; tests; 2026-12-24 runtime: no secret → 401 |
 | R69 | Job locking (no overlapping work) | UNVERIFIED | UNVERIFIED | leases + `SKIP LOCKED` in SQL; DB tests skipped |
 | R70 | Retry and failure handling | PASS | PASS | isolated sub-jobs, 502 without stack; tests |
 | R71 | pg_cron every 2 min, URL + secret from Vault | PASS | PASS | `call_agents_job`; static migration tests |
@@ -142,7 +142,7 @@ Percentages in the summary are computed from these rows, not from files.
 | R76 | Permissions checked server-side, tenant-scoped | PASS | PASS | auth + RLS client + tool filters |
 | R77 | Idempotency keys on actions | PARTIAL | PARTIAL | emails yes; `agent_raise_ticket` no (Audit L-2) |
 | R78 | No automatic freeze / transfer / KYC approval | PASS | PASS | no such code path |
-| R79 | CORS only `ALLOWED_ORIGINS` | PASS | PASS | tests |
+| R79 | CORS only `ALLOWED_ORIGINS` | PASS | PASS | tests; 2026-12-24 runtime: foreign `Origin` gets no `Access-Control-Allow-Origin` |
 | R80 | `.env` never committed | PASS | PASS | `.gitignore`; not tracked |
 
 ## Gemini and RAG
@@ -172,21 +172,29 @@ Percentages in the summary are computed from these rows, not from files.
 | ID | Requirement | Baseline | Now | Evidence / notes |
 |---|---|---|---|---|
 | R93 | Policy answers via RAG | PARTIAL | PARTIAL | `voice_search_public_policy` (documents an ADMIN marked public), not Railway |
-| R94 | OTP before account information | MISSING | MISSING | account questions are transferred to a human instead (safe) |
+| R94 | OTP before account information | MISSING | UNVERIFIED | built 2026-12-31: `voice_start_otp` / `voice_verify_otp` (`20261231090000`, not applied yet); tests pass locally |
 | R95 | Human transfer for emergency / angry / low confidence | PASS | PASS | `tests/voice.test.ts` |
-| R96 | Save call summaries | MISSING | MISSING | |
-| R97 | Create support tickets when needed | MISSING | MISSING | |
+| R96 | Save call summaries | MISSING | UNVERIFIED | built 2026-12-31: `voice_finish_call` writes `voice_calls.summary` (not applied yet) |
+| R97 | Create support tickets when needed | MISSING | UNVERIFIED | built 2026-12-31: ticket for emergencies and unanswered transfers (not applied yet) |
 | R98 | No account data before verification | PASS | PASS | voice path has no account access at all |
 
-## Summary (98 requirements)
+## Deployment readiness and tooling (added 2026-12-24)
+
+| ID | Requirement | Baseline | Now | Evidence / notes |
+|---|---|---|---|---|
+| R99 | Environment variables documented | — | PARTIAL | `.env.example` lacks `SMS_ENABLED`, `TWILIO_SMS_FROM`, `LOG_LEVEL` (used in `src/`); the SMS pair is documented in README and `docs/DEPLOY_RENDER.md` |
+| R100 | Render deployment configuration ready | — | PASS | `render.yaml`: `npm ci --include=dev && npm run build`, `npm start`, `healthCheckPath: /health`, secrets `sync: false`; build and start verified locally. Note `autoDeploy: true` |
+| R101 | Static analysis: type check and ESLint | — | PARTIAL | `tsc --noEmit` (strict) passes; ESLint is not installed or configured |
+
+## Summary (98 requirements at baseline, 101 now)
 
 | Status | Baseline | % | Now | % |
 |---|---|---|---|---|
-| PASS | 45 | 45.9% | 46 | 46.9% |
-| PARTIAL | 22 | 22.4% | 17 | 17.3% |
-| MISSING | 5 | 5.1% | 5 | 5.1% |
+| PASS | 45 | 45.9% | 47 | 46.5% |
+| PARTIAL | 22 | 22.4% | 19 | 18.8% |
+| MISSING | 5 | 5.1% | 5 | 5.0% |
 | UNSAFE | 2 | 2.0% | 1 | 1.0% |
-| UNVERIFIED | 24 | 24.5% | 29 | 29.6% |
+| UNVERIFIED | 24 | 24.5% | 29 | 28.7% |
 
 Moving rows from PARTIAL/UNSAFE to UNVERIFIED is deliberate. Those fixes are SQL that this machine cannot
 execute, so they are not counted as PASS until `tests/db/*` runs against a test database.

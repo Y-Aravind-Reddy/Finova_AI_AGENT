@@ -65,5 +65,9 @@ services:
       # Human support line callers are transferred to
       - key: VOICE_TRANSFER_NUMBER
         sync: false
+      # Same value as the Supabase Vault secret finova_voice_secret (32+ random characters).
+      # Empty = the voice agent gives policy answers and transfers only.
+      - key: VOICE_DB_SECRET
+        sync: false
       - key: VOICE_WEBHOOK_BASE_URL
         value: https://finova-ai-agent.onrender.com

@@ -80,10 +80,11 @@ curl -X POST https://finova-ai-agent.onrender.com/api/jobs/dispatch   -> 401 (no
   them on the Starter plan.
 - Logs: Dashboard → finova-ai-agent → **Logs** (JSON lines; no tokens or keys are logged).
 
-## 5. Voice agent (optional, step 7): policy answers only
-Callers are not signed in, so the voice agent has **no account access**. It answers policy questions only from
-documents an admin marked public. It transfers to a human for account questions, emergencies (stolen card,
-fraud, money debited...), angry callers, and after 2 failed answers. Nothing is stored.
+## 5. Voice agent (optional, step 7)
+It answers policy questions from documents an admin marked public, and transfers to a human for emergencies
+(stolen card, fraud, money debited...), angry callers, and after 2 failed answers. Steps 1 to 4 set this up.
+Step 5 adds account answers (after an SMS code), call summaries and tickets. Without step 5, account questions
+are transferred and nothing is stored.
 
 1. Mark the documents callers may hear (Supabase SQL editor):
    ```sql
@@ -105,6 +106,23 @@ fraud, money debited...), angry callers, and after 2 failed answers. Nothing is 
    | `VOICE_WEBHOOK_BASE_URL` | `https://finova-ai-agent.onrender.com` (must match the URL in Twilio exactly) |
 
 4. Call the number. Logs show `voice call` / `voice turn` lines (call id + outcome; the caller's words are never logged).
+
+5. Account answers, summaries and tickets:
+   1. Apply `supabase/migrations/20261231090000_voice_account_access.sql`.
+   2. Make one random value (`openssl rand -hex 32`). Store it in the SQL editor
+      (`SELECT vault.create_secret('<value>', 'finova_voice_secret');`) and in Render as `VOICE_DB_SECRET`.
+   3. Turn on SMS in Render: `SMS_ENABLED=true`, `TWILIO_ACCOUNT_SID`, `TWILIO_SMS_FROM` (section 6, India DLT note included).
+   4. Twilio console → your number → Voice → **Call status changes**: `POST`
+      `https://finova-ai-agent.onrender.com/api/voice/status`. This writes the summary when a caller hangs up.
+   5. Each customer needs their own real number in `profiles.phone`. Sign-up fills in `+1 (212) 555-0100` when
+      none is given; a number shared by several customers can never be verified and goes to a human.
+
+   Rules (in SQL): one code per call, 3 attempts, 5 minutes, 3 codes per customer per hour. Codes are typed on the
+   keypad, never spoken. ADMIN and SUPPORT_EXECUTIVE can read their own bank's `voice_calls`.
+   A ticket is opened for emergencies, when the transfer is not answered, and when no support line is set.
+
+   **Personal data:** `voice_calls` keeps the caller's number and short questions (numbers of 3+ digits removed).
+   Decide how long to keep it and tell callers.
 
 Twilio waits about 15 s for an answer. If the free service is asleep the first call fails, which is one more
 reason to keep the 2-minute pg_cron dispatch job running.

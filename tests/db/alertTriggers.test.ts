@@ -270,12 +270,24 @@ describe.skipIf(!DB_URL)('alert triggers (database)', () => {
     expect(await alerts(fx.customer, 'KYC_MISSING')).toHaveLength(0);
   });
 
+  it('agent_raise_ticket saves the message in notes and an emergency raises the RED alert', async () => {
+    const [{ r }] = await asUser(fx.customer, () =>
+      q<{ r: { ticket_id: string } }>(`SELECT public.agent_raise_ticket('Help please', 'My card was stolen') AS r`),
+    );
+    const [t] = await q(`SELECT user_id, tenant_id, subject, notes FROM public.support_tickets WHERE ticket_id = $1`, [r.ticket_id]);
+    expect(t).toEqual({ user_id: fx.customer, tenant_id: fx.tenantA, subject: 'Help please', notes: 'My card was stolen' });
+    expect(await alerts(fx.customer, 'EMERGENCY_TICKET')).toEqual([{ rule_code: 'EMERGENCY_TICKET', severity: 'RED' }]);
+  });
+
   it('a customer cannot run the KYC gate for another customer', async () => {
     await q('SAVEPOINT gate');
+    // Roll back inside asUser: after an error, its own RESET ROLE would fail in the aborted transaction.
     const err = await asUser(fx.customer, () =>
-      q(`SELECT public.kyc_gate_check($1)`, [fx.customer2]).catch((e: { code?: string }) => e),
+      q(`SELECT public.kyc_gate_check($1)`, [fx.customer2]).catch(async (e: { code?: string }) => {
+        await q('ROLLBACK TO SAVEPOINT gate');
+        return e;
+      }),
     );
-    await q('ROLLBACK TO SAVEPOINT gate');
     expect((err as { code?: string }).code).toBe('42501');
   });
 

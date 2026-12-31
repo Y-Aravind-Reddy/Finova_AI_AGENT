@@ -188,6 +188,23 @@ describe('tools', () => {
     ]);
   });
 
+  it('get_ticket and draft_reply read the customer message from notes; no unknown column is selected', async () => {
+    const db = fakeSupabase({ ...seed(), support_tickets: [{ ticket_id: 'TCK-1', tenant_id: TENANT, subject: 'Card', notes: 'It does not work' }] });
+    const selects: string[] = [];
+    const from = db.client.from.bind(db.client);
+    db.client.from = ((table: string) => {
+      const q = from(table) as any;
+      const select = q.select;
+      q.select = (cols: string, o?: unknown) => (table === 'support_tickets' && selects.push(cols), select(cols, o));
+      return q;
+    }) as typeof db.client.from;
+    const { ctx } = ctxFor('SUPPORT_EXECUTIVE', db);
+    expect(await TOOLS.get_ticket!.handler({ id: 'TCK-1' }, ctx)).toMatchObject({ ticket: { notes: 'It does not work' } });
+    expect(await TOOLS.draft_reply!.handler({ ticket_id: 'TCK-1' }, ctx)).toMatchObject({ ticket: { message: 'It does not work' } });
+    expect(selects).toHaveLength(2);
+    for (const s of selects) expect(s).not.toMatch(/\bdescription\b/);
+  });
+
   it('raise_ticket goes through the agent_raise_ticket RPC with only subject + description', async () => {
     const db = fakeSupabase(seed(), { agent_raise_ticket: () => ({ ticket_id: 'TCK-261218-ABC123', status: 'Open' }) });
     const { ctx } = ctxFor('CUSTOMER', db);
@@ -299,7 +316,8 @@ describe('/api/agents/*', () => {
   it('GET /me returns the agent for the verified role', async () => {
     const res = await request(appAs('SUPPORT_EXECUTIVE').app).get('/api/agents/me');
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ role: 'SUPPORT_EXECUTIVE', agent: 'support', label: 'Support Agent', tools: ROLE_TOOLS.support });
+    expect(res.body).toEqual({ role: 'SUPPORT_EXECUTIVE', agent: 'support', label: 'Support Agent', tools: ROLE_TOOLS.support,
+      agents: [{ name: 'support', label: 'Support Agent' }] });
   });
 
   it('role in the request body is ignored', async () => {

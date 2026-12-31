@@ -101,3 +101,10 @@ If not allowed, show the message and link to `/customer/kyc`. The alert and noti
 - the bell receives a new notification without a reload;
 - agent chat works for each role;
 - `/api/ai/chat` still works.
+
+## Compliance Agent: direct access (optional website change)
+`GET /api/agents/me` now also returns `agents: [{ name, label }]`, the agents this user may talk to. For ADMIN and
+SUPER_ADMIN that is main, finance, support and compliance; every other role gets only its own.
+To let an admin talk to one directly, show these as a selector and send the choice with the message:
+`POST /api/agents/chat { "message": "...", "agent": "compliance" }`. Without `agent` nothing changes.
+The service checks the choice against the verified role (403 otherwise).

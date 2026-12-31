@@ -7,7 +7,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
  * that a tool filtered by tenant / user.
  */
 type Row = Record<string, unknown>;
-type Filter = { op: 'eq' | 'neq' | 'in' | 'gte'; col: string; val: unknown };
+type Filter = { op: 'eq' | 'neq' | 'in' | 'gte' | 'lte' | 'lt' | 'ilike'; col: string; val: unknown };
 
 export interface QueryLog {
   table: string;
@@ -32,6 +32,7 @@ export function fakeSupabase(
     let max = Infinity;
     let single: 'single' | 'maybe' | null = null;
     let inserted: Row[] | null = null;
+    let head = false;
 
     const run = () => {
       if (entry.action === 'insert') {
@@ -44,6 +45,10 @@ export function fakeSupabase(
           if (f.op === 'eq') return v === f.val;
           if (f.op === 'neq') return v !== f.val;
           if (f.op === 'in') return (f.val as unknown[]).includes(v);
+          if (f.op === 'ilike') return String(v).toLowerCase().includes(String(f.val).replaceAll('%', '').toLowerCase());
+          if (v === null || v === undefined) return false; // SQL: NULL never matches a comparison
+          if (f.op === 'lte') return String(v) <= String(f.val);
+          if (f.op === 'lt') return String(v) < String(f.val);
           return String(v) >= String(f.val);
         }),
       );
@@ -51,6 +56,7 @@ export function fakeSupabase(
         rows.forEach((r) => Object.assign(r, entry.payload));
         return { data: null, error: null };
       }
+      if (head) return { data: null, count: rows.length, error: null };
       if (orderCol) {
         const c = orderCol;
         rows = [...rows].sort((a, b) => (String(a[c]) < String(b[c]) ? -1 : 1) * (ascending ? 1 : -1));
@@ -62,11 +68,14 @@ export function fakeSupabase(
     };
 
     const q: any = {
-      select: () => q,
+      select: (_cols?: string, opts?: { head?: boolean }) => ((head = opts?.head === true), q),
       eq: (col: string, val: unknown) => (entry.filters.push({ op: 'eq', col, val }), q),
       neq: (col: string, val: unknown) => (entry.filters.push({ op: 'neq', col, val }), q),
       in: (col: string, val: unknown[]) => (entry.filters.push({ op: 'in', col, val }), q),
       gte: (col: string, val: unknown) => (entry.filters.push({ op: 'gte', col, val }), q),
+      lte: (col: string, val: unknown) => (entry.filters.push({ op: 'lte', col, val }), q),
+      lt: (col: string, val: unknown) => (entry.filters.push({ op: 'lt', col, val }), q),
+      ilike: (col: string, val: unknown) => (entry.filters.push({ op: 'ilike', col, val }), q),
       order: (col: string, opts?: { ascending?: boolean }) => ((orderCol = col), (ascending = opts?.ascending ?? true), q),
       limit: (n: number) => ((max = n), q),
       maybeSingle: () => ((single = 'maybe'), q),

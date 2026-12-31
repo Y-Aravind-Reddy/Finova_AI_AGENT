@@ -302,7 +302,7 @@ async function loadTicket(ctx: ToolContext, idArg: unknown): Promise<Ticket | nu
   const list = await rows<Ticket>(
     db(ctx)
       .from('support_tickets')
-      .select(`${TICKET_COLUMNS}, description, notes, account_tier, csat_rating`)
+      .select(`${TICKET_COLUMNS}, notes, account_tier, csat_rating`)
       .eq('tenant_id', ctx.auth.tenantId)
       .eq('ticket_id', id)
       .limit(1),
@@ -312,7 +312,7 @@ async function loadTicket(ctx: ToolContext, idArg: unknown): Promise<Ticket | nu
 
 const getTicket: ToolDef = {
   name: 'get_ticket',
-  description: 'Get one support ticket with its description and notes.',
+  description: 'Get one support ticket with the customer\'s message (notes).',
   parameters: obj({ id: { type: 'string', description: 'Ticket id, e.g. TCK-1234.' } }, ['id']),
   async handler(args, ctx) {
     const t = await loadTicket(ctx, args.id);
@@ -338,7 +338,7 @@ const draftReply: ToolDef = {
         subject: t.subject,
         category: t.category,
         status: t.status,
-        description: t.description,
+        message: t.notes,
       },
       instructions:
         'Draft a short, polite reply addressed to the customer by first name. Do not promise refunds or timelines, do not mention internal risk scores, thresholds or other customers. Mark it clearly as a DRAFT for the executive to review.',
@@ -463,6 +463,15 @@ const raiseTicket: ToolDef = {
 };
 
 // ------------------------------------------------------------------ compliance
+async function customerNames(ctx: ToolContext, list: { user_id?: any }[]): Promise<Map<string, string>> {
+  const ids = [...new Set(list.map((k) => k.user_id).filter(Boolean))];
+  if (!ids.length) return new Map();
+  const people = await rows<{ id: string; name: string; tenant_id: string }>(
+    db(ctx).from('profiles').select('id, name, tenant_id').in('id', ids),
+  );
+  return new Map(sameTenant(people, ctx.auth.tenantId).map((p) => [p.id, p.name]));
+}
+
 const listPendingKyc: ToolDef = {
   name: 'list_pending_kyc',
   description: 'KYC documents in this bank that are not verified yet, with the customer name.',
@@ -480,14 +489,7 @@ const listPendingKyc: ToolDef = {
       ),
       ctx.auth.tenantId,
     );
-    const ids = [...new Set(list.map((k) => k.user_id).filter(Boolean))];
-    const names = new Map<string, string>();
-    if (ids.length) {
-      const people = await rows<{ id: string; name: string; tenant_id: string }>(
-        db(ctx).from('profiles').select('id, name, tenant_id').in('id', ids),
-      );
-      for (const p of sameTenant(people, ctx.auth.tenantId)) names.set(p.id, p.name);
-    }
+    const names = await customerNames(ctx, list);
     return {
       count: list.length,
       pending: list.map((k) => ({
@@ -508,6 +510,166 @@ const listKycAlerts: ToolDef = {
   parameters: obj({ date: { type: 'string', description: 'YYYY-MM-DD, "today" (default) or "yesterday".' } }),
   async handler(args, ctx) {
     return listAlerts.handler({ date: args.date, rule_code: 'KYC_MISSING' }, ctx);
+  },
+};
+
+/** Verified documents that expire within this many days are listed as "expiring soon". */
+const KYC_EXPIRY_NOTICE_DAYS = 30;
+
+type KycDoc = { status?: unknown; expiry_date?: unknown };
+
+/**
+ * KYC findings decided by code, not by the model (CLAUDE.md rule 9). `verified` follows the same
+ * rule as kyc_gate_check in SQL (any document with status Verified); expiry is reported, not enforced.
+ */
+export function kycFindings(docs: KycDoc[], today: string): { verified: boolean; findings: string[] } {
+  const verified = docs.some((d) => d.status === 'Verified');
+  const findings: string[] = [];
+  if (!docs.length) findings.push('NO_DOCUMENTS');
+  else if (!verified) findings.push('NOT_VERIFIED');
+  if (docs.some((d) => d.status === 'Pending' || d.status === 'Under Review')) findings.push('AWAITING_REVIEW');
+  const soon = addDays(today, KYC_EXPIRY_NOTICE_DAYS);
+  const expiries = docs.filter((d) => d.status === 'Verified' && typeof d.expiry_date === 'string').map((d) => String(d.expiry_date));
+  if (expiries.some((e) => e < today)) findings.push('VERIFIED_DOCUMENT_EXPIRED');
+  if (expiries.some((e) => e >= today && e <= soon)) findings.push('VERIFIED_DOCUMENT_EXPIRING_SOON');
+  return { verified, findings };
+}
+
+function addDays(date: string, days: number): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+const getCustomerKyc: ToolDef = {
+  name: 'get_customer_kyc',
+  description:
+    "One customer's KYC file: documents, review status, expiry, rejection reason, sign-up steps, held actions and rule-based findings. Give customer_id (uuid) or a name.",
+  parameters: obj({
+    customer_id: { type: 'string', description: 'Profile id (uuid), if known.' },
+    name: { type: 'string', description: 'Full or part of the customer name, when the id is not known.' },
+  }),
+  async handler(args, ctx) {
+    const id = str(args.customer_id, 64);
+    const name = str(args.name, 100)?.replace(/[%_\\*]/g, '').trim();
+    if (id && !UUID_RE.test(id)) throw new ToolError('customer_id must be a uuid. Use name to search by name.');
+    if (!id && (!name || name.length < 2)) throw new ToolError('customer_id or a name (2+ characters) is required.');
+
+    let people = db(ctx).from('profiles').select('id, name, status, tenant_id').eq('tenant_id', ctx.auth.tenantId).eq('role', 'CUSTOMER');
+    people = id ? people.eq('id', id) : people.ilike('name', `%${name}%`);
+    const found = sameTenant(await rows<Record<string, any>>(people.limit(6)), ctx.auth.tenantId);
+    if (!found.length) return { found: false, message: 'No customer like that in this bank.' };
+    if (found.length > 1) {
+      return {
+        found: false,
+        message: found.length > 5 ? 'Many customers match. Ask for the full name.' : 'Several customers match. Ask which one is meant.',
+        matches: found.slice(0, 5).map((p) => ({ customer_id: p.id, name: p.name })),
+      };
+    }
+
+    const customer = found[0]!;
+    const own = <T>(q: T) => (q as any).eq('tenant_id', ctx.auth.tenantId) as T;
+    const [docs, onboarding, held] = await Promise.all([
+      rows<Record<string, any>>(
+        own(db(ctx).from('kyc_records').select('id, tenant_id, title, document_type, status, verified_by, uploaded_at, expiry_date, rejection_reason'))
+          .eq('user_id', customer.id)
+          .order('uploaded_at', { ascending: false })
+          .limit(MAX_ROWS),
+      ),
+      rows<Record<string, any>>(own(db(ctx).from('onboarding_progress').select('steps, tenant_id')).eq('user_id', customer.id).limit(1)),
+      rows<Record<string, any>>(
+        own(db(ctx).from('alerts').select('id, tenant_id, status, details, created_at'))
+          .eq('customer_user_id', customer.id)
+          .eq('rule_code', 'KYC_MISSING')
+          .order('created_at', { ascending: false })
+          .limit(10),
+      ),
+    ]);
+    const documents = sameTenant(docs, ctx.auth.tenantId).map(({ tenant_id: _t, ...d }) => d);
+    const steps = sameTenant(onboarding, ctx.auth.tenantId)[0]?.steps as Record<string, boolean> | undefined;
+    return {
+      found: true,
+      customer: { customer_id: customer.id, name: customer.name, status: customer.status },
+      ...kycFindings(documents, istToday(ctx.now)),
+      // Set by the website when a KYC officer verifies a document. No OCR text or score is stored.
+      ocr_step_done: steps ? steps.ocr_verified === true : null,
+      missing_steps: Object.entries(steps ?? {}).filter(([, done]) => done !== true).map(([key]) => STEP_TEXT[key] ?? key),
+      documents,
+      held_actions: sameTenant(held, ctx.auth.tenantId).map((a) => ({ action: a.details?.action ?? null, status: a.status, created_at: a.created_at })),
+    };
+  },
+};
+
+const listExpiringKyc: ToolDef = {
+  name: 'list_expiring_kyc',
+  description: 'Verified KYC documents that have expired or will expire soon, oldest expiry first.',
+  parameters: obj({ days: { type: 'integer', description: `Days ahead to look (0-365, default ${KYC_EXPIRY_NOTICE_DAYS}). 0 = already expired or expiring today.` } }),
+  async handler(args, ctx) {
+    const today = istToday(ctx.now);
+    const days = int(args.days, KYC_EXPIRY_NOTICE_DAYS, 0, 365);
+    const list = sameTenant(
+      await rows<Record<string, any>>(
+        db(ctx)
+          .from('kyc_records')
+          .select('id, tenant_id, user_id, title, document_type, status, expiry_date')
+          .eq('tenant_id', ctx.auth.tenantId)
+          .eq('status', 'Verified')
+          .lte('expiry_date', addDays(today, days))
+          .order('expiry_date', { ascending: true })
+          .limit(MAX_ROWS),
+      ),
+      ctx.auth.tenantId,
+    );
+    const names = await customerNames(ctx, list);
+    return {
+      today,
+      days,
+      count: list.length,
+      more_may_exist: list.length === MAX_ROWS,
+      documents: list.map((k) => ({
+        customer: names.get(k.user_id) ?? 'Unknown customer',
+        customer_id: k.user_id,
+        document: k.title,
+        document_type: k.document_type,
+        expiry_date: k.expiry_date,
+        expired: String(k.expiry_date) < today,
+      })),
+    };
+  },
+};
+
+const kycSummary: ToolDef = {
+  name: 'kyc_summary',
+  description: 'KYC counts for this bank: documents per status, expired verified documents, and actions held today because KYC was missing.',
+  parameters: obj({}),
+  async handler(_args, ctx) {
+    const today = istToday(ctx.now);
+    // Counted by the database (head request), so large banks are not cut off at a row limit.
+    const count = async (query: PromiseLike<{ count: number | null; error: { message: string } | null }>) => {
+      const { count: n, error } = await query;
+      if (error) throw new ToolError(`Database read failed: ${error.message}`);
+      return n ?? 0;
+    };
+    const docs = () => db(ctx).from('kyc_records').select('id', { count: 'exact', head: true }).eq('tenant_id', ctx.auth.tenantId);
+    const [verified, underReview, pending, archived, expired, held] = await Promise.all([
+      count(docs().eq('status', 'Verified')),
+      count(docs().eq('status', 'Under Review')),
+      count(docs().eq('status', 'Pending')),
+      count(docs().eq('status', 'Archived')),
+      count(docs().eq('status', 'Verified').lt('expiry_date', today)),
+      count(
+        db(ctx)
+          .from('alerts')
+          .select('id', { count: 'exact', head: true })
+          .eq('tenant_id', ctx.auth.tenantId)
+          .eq('rule_code', 'KYC_MISSING')
+          .eq('alert_date', today),
+      ),
+    ]);
+    return {
+      date: today,
+      documents_by_status: { verified, under_review: underReview, pending, archived },
+      verified_but_expired: expired,
+      actions_held_today: held,
+    };
   },
 };
 
@@ -551,6 +713,9 @@ export const TOOLS: Record<string, ToolDef> = Object.fromEntries(
     raiseTicket,
     listPendingKyc,
     listKycAlerts,
+    getCustomerKyc,
+    listExpiringKyc,
+    kycSummary,
     askAgent,
   ].map((t) => [t.name, t]),
 );
@@ -558,7 +723,7 @@ export const TOOLS: Record<string, ToolDef> = Object.fromEntries(
 const FINANCE = ['list_alerts', 'get_customer_transactions', 'explain_alert'];
 const SUPPORT = ['list_tickets', 'get_ticket', 'draft_reply'];
 const CUSTOMER = ['my_transactions', 'my_tickets', 'my_kyc_status', 'my_onboarding_steps', 'raise_ticket'];
-const COMPLIANCE = ['list_pending_kyc', 'list_kyc_alerts'];
+const COMPLIANCE = ['list_pending_kyc', 'list_kyc_alerts', 'get_customer_kyc', 'list_expiring_kyc', 'kyc_summary'];
 
 /** Which tools each agent gets (spec 4.3). */
 export const ROLE_TOOLS: Record<AgentName, string[]> = {

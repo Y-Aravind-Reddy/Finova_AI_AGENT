@@ -304,7 +304,8 @@ describe.skipIf(!DB_URL)('job functions (database)', () => {
     it('enabled: one SMS per staff member of the role, handed out once; no phone -> SKIPPED', async () => {
       await q(`UPDATE public.alert_rules SET sms_enabled = TRUE WHERE tenant_id = $1`, [tenant]);
       await q(`UPDATE public.profiles SET phone = '98765 43210' WHERE id = $1`, [admin]);
-      const admin2 = await createUser('ADMIN', 'Ada Two'); // no phone
+      const admin2 = await createUser('ADMIN', 'Ada Two');
+      await q(`UPDATE public.profiles SET phone = NULL WHERE id = $1`, [admin2]); // sign-up fills in a default number
       const id = await notify(null, 'ADMIN', 'RED');
 
       const first = (await claimSms()).filter((d) => d.notification_id === id);

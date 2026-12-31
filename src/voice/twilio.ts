@@ -43,7 +43,13 @@ export const say = (text: string) => `<Say language="${LANG}">${xml(text)}</Say>
 export const gather = (action: string, prompt: string) =>
   `<Gather input="speech" action="${xml(action)}" method="POST" language="${LANG}" speechTimeout="auto" actionOnEmptyResult="true">${say(prompt)}</Gather>`;
 
-export const dial = (number: string) => `<Dial>${xml(number)}</Dial>`;
+/** Wait for a 6-digit code on the keypad, then POST it (Digits) to `action`. Codes are never taken by voice. */
+export const gatherCode = (action: string, prompt: string) =>
+  `<Gather input="dtmf" numDigits="6" timeout="30" action="${xml(action)}" method="POST" actionOnEmptyResult="true">${say(prompt)}</Gather>`;
+
+/** `action` (optional) is called with DialCallStatus when the transfer ends or nobody answers. */
+export const dial = (number: string, action?: string) =>
+  `<Dial${action ? ` action="${xml(action)}" method="POST"` : ''}>${xml(number)}</Dial>`;
 
 export const hangup = () => '<Hangup/>';
 

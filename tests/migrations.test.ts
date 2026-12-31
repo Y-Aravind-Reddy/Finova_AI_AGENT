@@ -283,3 +283,30 @@ describe('RED alert SMS migration', () => {
     }
   });
 });
+
+describe('agent_raise_ticket fix', () => {
+  it('stores the message in notes (scanned by the emergency rule) and changes nothing else', () => {
+    const old = fnBody(read('20261219090000_agent_actions.sql'), 'agent_raise_ticket');
+    const fixed = fnBody(read('20261231100000_agent_raise_ticket_notes.sql'), 'agent_raise_ticket');
+    expect(fixed).toBe(old.replace('subject, description,', 'subject, notes,'));
+  });
+});
+
+describe('voice account access migration', () => {
+  const sql = read(files.find((f) => f.endsWith('_voice_account_access.sql'))!).replace(/\r\n/g, '\n');
+  const fns = [...sql.matchAll(/CREATE\s+OR\s+REPLACE\s+FUNCTION\s+public\.(\w+)/gi)].map((m) => m[1]!);
+
+  it('every function anon may call checks the secret before anything else', () => {
+    const open = [...sql.matchAll(/GRANT EXECUTE ON FUNCTION public\.(\w+)\([^)]*\) TO anon;/g)].map((m) => m[1]!);
+    expect(open.sort()).toEqual(fns.filter((f) => f !== 'voice_require_secret').sort());
+    for (const fn of open) expect(fnBody(sql, fn), fn).toMatch(/\nBEGIN\n\s+PERFORM public\.voice_require_secret\(p_secret\);/);
+    for (const fn of fns) expect(sql).toMatch(new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC, anon, authenticated`));
+  });
+
+  it('codes are server-only and calls are read-only for staff', () => {
+    expect(sql).not.toMatch(/CREATE POLICY[^;]*voice_otps/i);
+    expect(sql).toContain('REVOKE ALL ON TABLE public.voice_otps FROM PUBLIC, anon, authenticated;');
+    expect(sql).not.toMatch(/GRANT (INSERT|UPDATE|DELETE|ALL)/i);
+    expect(fnBody(sql, 'voice_account_context')).not.toMatch(/risk_score/);
+  });
+});
